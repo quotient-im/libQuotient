@@ -1550,6 +1550,14 @@ std::expected<RoomEventPtr, DecryptionFailure> Room::Private::decrypt(
         return std::unexpected(decrypted.error());
     if (auto decryptedEvent = encryptedEvent.createDecrypted(*decrypted);
         decryptedEvent->roomId() == id) {
+        if (decryptedEvent->isStateEvent()) {
+            qCWarning(E2EE) << "Decrypted event claims to be a state event, rejecting";
+            return std::unexpected(DecryptionFailure::Other);
+        }
+        if (is<RedactionEvent>(*decryptedEvent)) {
+            qCWarning(E2EE) << "Decrypted event claims to be a redaction, rejecting";
+            return std::unexpected(DecryptionFailure::Other);
+        }
         return decryptedEvent;
     }
     qWarning(E2EE) << "Decrypted event" << encryptedEvent.id()
