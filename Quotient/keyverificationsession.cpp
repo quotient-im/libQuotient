@@ -148,6 +148,8 @@ QString KeyVerificationSession::verificationId() const
     return m_verificationId;
 }
 
+KeyVerificationSession::State KeyVerificationSession::state() const { return m_state; }
+
 Room* KeyVerificationSession::room() const
 {
     return m_room;
