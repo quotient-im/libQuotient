@@ -114,6 +114,9 @@ public:
     QString remoteDeviceId() const;
     QString verificationId() const;
 
+    State state() const;
+    SasState sasState() const;
+
     static KeyVerificationSession* requestDeviceVerification(const QString& userId, const QString& deviceId, Connection* connection);
     static KeyVerificationSession* requestUserVerification(Room* room, Connection* connection);
     static KeyVerificationSession* selfVerification(const QString& verificationId, Connection* connection);
