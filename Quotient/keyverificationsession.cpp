@@ -117,7 +117,7 @@ void KeyVerificationSession::setSasState(SasState state)
 
 QList<EmojiEntry> KeyVerificationSession::sasEmojis()
 {
-    auto raw = m_connection->d->keyVerificationSasEmoji(this);
+    const auto raw = m_connection->d->keyVerificationSasEmoji(this);
 
     QList<EmojiEntry> out;
     for (const auto& [symbol, description] : raw) {
