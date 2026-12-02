@@ -238,7 +238,9 @@ include(KDEInstallDirs)
 
 qt_extract_metatypes(${QUOTIENT_LIB_NAME} OUTPUT_FILES METATYPES_FILE)
 ecm_add_qml_module(${QUOTIENT_LIB_NAME}plugin URI io.github.quotient_im.libquotient GENERATE_PLUGIN_SOURCE DEPENDENCIES QtCore)
-target_include_directories(${QUOTIENT_LIB_NAME}plugin PRIVATE ${CMAKE_BINARY_DIR} ${CMAKE_SOURCE_DIR}/Quotient/e2ee)
+target_include_directories(${QUOTIENT_LIB_NAME}plugin PRIVATE
+    ${CMAKE_BINARY_DIR} ${PROJECT_SOURCE_DIR}/Quotient ${PROJECT_SOURCE_DIR}/Quotient/e2ee
+)
 qt_generate_foreign_qml_types(${QUOTIENT_LIB_NAME} ${QUOTIENT_LIB_NAME}plugin)
 target_link_libraries(${QUOTIENT_LIB_NAME}plugin PRIVATE ${Qt}::Core ${Qt}::Qml ${QUOTIENT_LIB_NAME})
 ecm_finalize_qml_module(${QUOTIENT_LIB_NAME}plugin DESTINATION ${KDE_INSTALL_QMLDIR} EXPORT ${QUOTIENT_LIB_NAME}Targets)
@@ -367,7 +369,7 @@ if (NOT CMAKE_CXX_COMPILER_ID STREQUAL GNU)
 endif ()
 
 target_include_directories(${QUOTIENT_LIB_NAME} PUBLIC
-    $<BUILD_INTERFACE:$<$<NOT:$<BOOL:${QUOTIENT_FORCE_NAMESPACED_INCLUDES}>>:${CMAKE_CURRENT_SOURCE_DIR}/Quotient>>
+    $<BUILD_INTERFACE:$<$<NOT:$<BOOL:${QUOTIENT_FORCE_NAMESPACED_INCLUDES}>>:${PROJECT_SOURCE_DIR}/Quotient>>
 )
 
 find_package(OpenSSL REQUIRED)
