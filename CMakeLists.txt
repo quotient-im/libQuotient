@@ -436,7 +436,7 @@ install(EXPORT ${QUOTIENT_LIB_NAME}Targets
 install(FILES
     "${CMAKE_CURRENT_BINARY_DIR}/${QUOTIENT_LIB_NAME}/${QUOTIENT_LIB_NAME}Config.cmake"
     "${CMAKE_CURRENT_BINARY_DIR}/${QUOTIENT_LIB_NAME}/${QUOTIENT_LIB_NAME}ConfigVersion.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/corrosion/${QUOTIENT_LIB_NAME}TargetsCorrosion.cmake"
+    "${CMAKE_BINARY_DIR}/corrosion/${QUOTIENT_LIB_NAME}TargetsCorrosion.cmake"
     DESTINATION ${CMakeFilesLocation}
 )
 install(EXPORT_ANDROID_MK ${QUOTIENT_LIB_NAME}Targets DESTINATION ${CMAKE_INSTALL_DATADIR}/ndk-modules)
