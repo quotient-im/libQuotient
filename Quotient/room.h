@@ -55,6 +55,7 @@ class ThreadInfos;
  */
 class QUOTIENT_API FileTransferInfo {
     Q_GADGET
+    QML_VALUE_TYPE(fileTransferInfo)
     Q_PROPERTY(bool isUpload MEMBER isUpload CONSTANT)
     Q_PROPERTY(bool active READ active CONSTANT)
     Q_PROPERTY(bool started READ started CONSTANT)
