@@ -8,6 +8,7 @@
 
 #include <QtCore/QPromise>
 #include <QtCore/QFuture>
+#include <QtQmlIntegration/qqmlintegration.h>
 
 #include <any>
 #include <utility>
@@ -16,6 +17,7 @@ namespace Quotient {
 
 namespace EventStatus {
     Q_NAMESPACE_EXPORT(QUOTIENT_API)
+    QML_ELEMENT
 
     /** Special marks an event can assume
      *

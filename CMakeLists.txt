@@ -240,6 +240,7 @@ qt_extract_metatypes(${QUOTIENT_LIB_NAME} OUTPUT_FILES METATYPES_FILE)
 ecm_add_qml_module(${QUOTIENT_LIB_NAME}plugin URI io.github.quotient_im.libquotient GENERATE_PLUGIN_SOURCE DEPENDENCIES QtCore)
 target_include_directories(${QUOTIENT_LIB_NAME}plugin PRIVATE
     ${CMAKE_BINARY_DIR} ${PROJECT_SOURCE_DIR}/Quotient ${PROJECT_SOURCE_DIR}/Quotient/e2ee
+    ${PROJECT_SOURCE_DIR}/Quotient/jobs
 )
 qt_generate_foreign_qml_types(${QUOTIENT_LIB_NAME} ${QUOTIENT_LIB_NAME}plugin)
 target_link_libraries(${QUOTIENT_LIB_NAME}plugin PRIVATE ${Qt}::Core ${Qt}::Qml ${QUOTIENT_LIB_NAME})
