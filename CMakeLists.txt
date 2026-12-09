@@ -65,7 +65,7 @@ set(${PROJECT_NAME}_INSTALL_INCLUDEDIR
         "directory to install ${PROJECT_NAME} include files to")
 
 set(CMAKE_AUTORCC ON)
-set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
 find_package(${Qt} ${QtMinVersion} REQUIRED Core Network Gui Test Sql Qml)
 get_filename_component(Qt_Prefix "${${Qt}_DIR}/../../../.." ABSOLUTE)

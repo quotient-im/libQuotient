@@ -98,7 +98,6 @@ jobs:
                     -DBUILD_SHARED_LIBS=${{ runner.os == 'Linux' }} \
                     -DCMAKE_INSTALL_PREFIX=~/.local \
                     -DCMAKE_PREFIX_PATH=~/.local \
-                    -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON \
                     "
 
         QUOTEST_ORIGIN="$QUOTEST_ORIGIN/E2EE"
