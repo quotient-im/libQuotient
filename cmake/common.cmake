@@ -12,6 +12,9 @@ set(QUOTIENT_LIB_NAME "Quotient${Qt}")
 include(CheckCXXCompilerFlag)
 include(FeatureSummary)
 set(CMAKE_AUTOMOC ON)
+# In common.cmake (not CI) so the standalone quotest build gets it too; on macOS
+# LD_LIBRARY_PATH is a no-op, so quotest needs this to find libQuotient at runtime.
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 
 # On Windows the executable and its dependent DLLs are kept together in the
 # prefix root; elsewhere we use the standard GNU layout.
