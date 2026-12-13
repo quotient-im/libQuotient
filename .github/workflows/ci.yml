@@ -113,7 +113,6 @@ jobs:
 
         if [[ '${{ runner.os }}' != 'Windows' ]]; then
             BIN_DIR=/bin
-            echo "LIB_PATH=$HOME/.local/lib" >>$GITHUB_ENV
         fi
         echo "BIN_DIR=$BIN_DIR" >>$GITHUB_ENV
         echo "~/.local$BIN_DIR" >>$GITHUB_PATH
@@ -205,7 +204,7 @@ jobs:
         cmake -S quotest -B $BUILD_PATH/../quotest-standalone \
             $CMAKE_ARGS -DQuotient_INSTALL_TESTS=ON
         cmake --build $BUILD_PATH/../quotest-standalone --target install
-        LD_LIBRARY_PATH=$LIB_PATH quotest --help # Just try to launch it and see if it doesn't fail
+        quotest --help # Just try to launch it and see if it doesn't fail
 
     - name: Run tests
       env:
@@ -223,7 +222,6 @@ jobs:
         fi
         GTEST_COLOR=1 ctest $CTEST_ARGS
         [[ -z "$TEST_USER" ]] || \
-            LD_LIBRARY_PATH=$LIB_PATH \
             quotest "$TEST_USER" "$TEST_PWD" quotest-gha '#quotest:matrix.org' "$QUOTEST_ORIGIN"
       timeout-minutes: 4 # quotest is supposed to finish within 3 minutes, actually
 
