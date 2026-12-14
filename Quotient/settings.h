@@ -8,6 +8,7 @@
 #include <QtCore/QSettings>
 #include <QtCore/QUrl>
 #include <QtCore/QStringBuilder>
+#include <QtQmlIntegration/qqmlintegration.h>
 
 #include <ranges>
 
@@ -17,6 +18,7 @@ namespace Quotient {
 
 class QUOTIENT_API Settings : public QSettings {
     Q_OBJECT
+    QML_ELEMENT
 public:
     /// Add a legacy organisation/application name to migrate settings from
     /*!

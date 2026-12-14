@@ -33,6 +33,7 @@ struct JobBackoffStrategy {
 
 class QUOTIENT_API BaseJob : public QObject {
     Q_OBJECT
+    QML_ANONYMOUS
     Q_PROPERTY(QUrl requestUrl READ requestUrl CONSTANT)
     Q_PROPERTY(int statusCode READ error NOTIFY statusChanged)
 
@@ -487,3 +488,5 @@ public:
 };
 
 } // namespace Quotient
+
+Q_DECLARE_OPAQUE_POINTER(Quotient::ConnectionData*)
