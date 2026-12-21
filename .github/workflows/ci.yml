@@ -249,3 +249,38 @@ jobs:
           -Dsonar.cfamily.compile-commands=${{ env.SONAR_DIR }}/compile_commands.json
           -Dsonar.cfamily.threads=2
           -Dsonar.cfamily.gcov.reportsPath=.coverage
+
+  FreeBSD-CI:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: cpa.sh {0}
+    steps:
+      - name: Repository checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Start VM
+        uses: cross-platform-actions/action@5ea7e8e4677bd726033a10b094ba1c5762b15dee # v1.3.0
+        with:
+          operating_system: freebsd
+          version: '15.1'
+          architecture: 'x86_64'
+      - name: Run commands
+        run: |
+          # Use latest package set
+          sudo mkdir -p /usr/local/etc/pkg/repos/
+          sudo cp /etc/pkg/FreeBSD.conf /usr/local/etc/pkg/repos/FreeBSD.conf
+          sudo sed -i.bak -e 's|/quarterly|/latest|' /usr/local/etc/pkg/repos/FreeBSD.conf
+
+          # Free up some space
+          sudo rm -rf /usr/lib/debug /usr/lib32 || true
+
+          sudo pkg install -y cmake-core ninja pkgconf kf6-extra-cmake-modules \
+                qt6-base qt6-declarative qt6-tools qtkeychain \
+                bash corrosion
+
+          # Build in release mode to save space
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release
+          ninja -C build
+          sudo ninja -C build install
+          cd build && ctest --output-on-failure --label-exclude needs_mock_server
