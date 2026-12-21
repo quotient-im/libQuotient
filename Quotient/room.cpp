@@ -1529,6 +1529,14 @@ RoomEventPtr Room::decryptMessage(const EncryptedEvent& encryptedEvent)
     }
     if (auto decryptedEvent = encryptedEvent.createDecrypted(decrypted);
         decryptedEvent->roomId() == id()) {
+        if (decryptedEvent->isStateEvent()) {
+            qCWarning(E2EE) << "Decrypted event claims to be a state event, rejecting";
+            return {};
+        }
+        if (is<RedactionEvent>(*decryptedEvent)) {
+            qCWarning(E2EE) << "Decrypted event claims to be a redaction, rejecting";
+            return {};
+        }
         return decryptedEvent;
     }
     qWarning(E2EE) << "Decrypted event" << encryptedEvent.id()
@@ -1910,23 +1918,34 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
         auto type = eventItem->matrixType();
         auto contentJson = eventItem->contentJson();
 
-        connection->shareRoomKey(q, [this, txnId, type, contentJson, &eventItem]() {
+        connection->shareRoomKey(q, [this, txnId, type, contentJson]() {
             auto eventItemIter = q->findPendingEvent(txnId);
-            const RoomEvent* _event = eventItemIter->event();
+            if (eventItemIter == unsyncedEvents.end()) {
+                qCDebug(EVENTS) << "Pending event for transaction" << txnId
+                                << "was discarded while sharing the room key, not sending it";
+                return;
+            }
             std::unique_ptr<EncryptedEvent> encryptedEvent;
-            auto content = QJsonDocument::fromJson(connection->encryptRoomEvent(q, QJsonDocument(contentJson).toJson(), type).toUtf8()).object();
+            const auto encrypted = connection->encryptRoomEvent(q, QJsonDocument(contentJson).toJson(), type);
+            if (encrypted.isEmpty()) {
+                // Sending would only produce an event nobody can decrypt
+                qCWarning(E2EE) << "Failed to encrypt the event for transaction" << txnId;
+                eventItemIter->setSendingFailed(tr("Could not encrypt this message"));
+                emit q->pendingEventChanged(int(eventItemIter - unsyncedEvents.begin()));
+                return;
+            }
+            auto content = QJsonDocument::fromJson(encrypted.toUtf8()).object();
             encryptedEvent = makeEvent<EncryptedEvent>(content[u"ciphertext"_s].toString().toUtf8(), content[u"sender_key"_s].toString(), content[u"device_id"_s].toString(), content[u"session_id"_s].toString());
             encryptedEvent->setTransactionId(connection->generateTxnId());
             encryptedEvent->setRoomId(id);
             encryptedEvent->setSender(connection->userId());
             if (contentJson.contains(RelatesToKey)) {
-                encryptedEvent->applyRelationFrom(*eventItem);
+                encryptedEvent->applyRelationFrom(*eventItemIter->event());
             }
             // We show the unencrypted event locally while pending. The echo
             // check will throw the encrypted version out
-            _event = encryptedEvent.get();
-            if (auto call = connection->callApi<SendMessageJob>(BackgroundRequest, id, _event->matrixType(),
-                                                                txnId, _event->contentJson())) {
+            if (auto call = connection->callApi<SendMessageJob>(BackgroundRequest, id, encryptedEvent->matrixType(),
+                                                                txnId, encryptedEvent->contentJson())) {
                 // Below - find pending events by txnIds again because PendingEventItems may move around
                 // as unsyncedEvents vector grows.
                 Room::connect(call, &BaseJob::sentRequest, q, [this, txnId] {
@@ -1955,6 +1974,12 @@ const PendingEventItem& Room::Private::doSendEvent(PendingEvents::iterator event
                 });
             } else
                 onEventSendingFailure(eventItemIter);
+        }, [this, txnId] {
+            // The event may have been discarded while the key was being shared
+            if (const auto it = q->findPendingEvent(txnId); it != unsyncedEvents.end()) {
+                it->setSendingFailed(tr("Could not share the encryption key for this message"));
+                emit q->pendingEventChanged(int(it - unsyncedEvents.begin()));
+            }
         });
     } else {
         if (auto call = connection->callApi<SendMessageJob>(BackgroundRequest, id, eventItem->matrixType(),
@@ -2509,8 +2534,6 @@ void Room::Private::decryptIncomingEvents(RoomEvents& events)
 {
     if (!connection->encryptionEnabled())
         return;
-    if (!q->usesEncryption())
-        return; // If the room doesn't use encryption now, it never did
 
     QElapsedTimer et;
     et.start();

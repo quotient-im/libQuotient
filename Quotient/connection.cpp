@@ -832,24 +832,36 @@ void Connection::Private::processOutgoingRequests()
                 break;
             }
             case OutgoingRequestType::RoomMessage: {
-                const auto room = q->room(stringFromRust(request.room_msg_room_id()));
+                // Already posted; it is either still on its way or has failed and waits for
+                // the user to resend or discard it. Posting it again would only duplicate it.
+                if (roomMessageRequestsInFlight.contains(id))
+                    break;
+                const auto roomId = stringFromRust(request.room_msg_room_id());
+                const auto room = q->room(roomId);
                 if (!room) {
-                    qCWarning(E2EE) << "Room" << stringFromRust(request.room_msg_room_id()) << "not found";
+                    // Rooms might still be loading; the request stays unmarked, so the crypto
+                    // machine returns it again and it's picked up on a later iteration
+                    qCWarning(E2EE) << "Room" << roomId << "not found, postponing request" << id;
                     break;
                 }
-                futures.append(
-                        room->post(loadEvent<RoomEvent>(stringFromRust(request.room_msg_matrix_type()),
-                                                    jsonFromRust(request.room_msg_content())))
-                        .whenMerged()
-                        .then([this, id](const RoomEvent& targetEvt) {
-                    (*cryptoMachine)
-                        ->mark_room_message_as_sent(stringToRust(targetEvt.id()), stringToRust(id));
-                }));
+                // Not waited for; posting it again is prevented by roomMessageRequestsInFlight
+                sendRoomMessageRequest(
+                    room, id,
+                    loadEvent<RoomEvent>(stringFromRust(request.room_msg_matrix_type()),
+                                         jsonFromRust(request.room_msg_content())));
                 break;
             }
         }
     }
 
+    // With nothing to wait for (all requests postponed or in flight), don't loop: whenAll() would
+    // return a finished future and the continuation below would run right away, retrying the same
+    // requests over and over. The next sync calls processOutgoingRequests() again anyway.
+    if (futures.isEmpty())
+        return;
+
+    // Set before attaching the continuation, which resets it
+    isHandlingOutgoing = true;
     QtFuture::whenAll(futures.begin(), futures.end()).then([this](const auto &) {
         isHandlingOutgoing = false;
         if (isBeingDestructed) {
@@ -857,7 +869,50 @@ void Connection::Private::processOutgoingRequests()
         }
         processOutgoingRequests();
     });
-    isHandlingOutgoing = true;
+}
+
+void Connection::Private::sendRoomMessageRequest(Room* room, const QString& requestId,
+                                                 RoomEventPtr event)
+{
+    const auto context = new QObject(room);
+
+    const auto& pendingItem = room->post(std::move(event));
+    const auto txnId = pendingItem->transactionId();
+    roomMessageRequestsInFlight.insert(requestId);
+    // The room may refuse to send the event right away, before the connections below exist
+    if (pendingItem.deliveryStatus() == EventStatus::SendingFailed)
+        qCWarning(E2EE) << "Failed to send room message for transaction" << txnId;
+
+    connect(room, &Room::messageSent, context,
+            [this, context, txnId, requestId](const QString& sentTxnId, const QString& eventId) {
+                if (sentTxnId != txnId)
+                    return;
+                if (cryptoMachine)
+                    (*cryptoMachine)
+                        ->mark_room_message_as_sent(stringToRust(eventId), stringToRust(requestId));
+                roomMessageRequestsInFlight.remove(requestId);
+                context->deleteLater();
+            });
+    // Keep listening after a failure: if the user resends the event, messageSent() still arrives
+    // and the request gets marked as sent
+    connect(room, &Room::pendingEventChanged, context, [room, txnId](int index) {
+        const auto& pendingEvents = room->pendingEvents();
+        if (index < 0 || std::cmp_greater_equal(index, pendingEvents.size()))
+            return;
+        if (const auto& item = pendingEvents[static_cast<size_t>(index)];
+            item->transactionId() == txnId
+            && item.deliveryStatus() == EventStatus::SendingFailed)
+            qCWarning(E2EE) << "Failed to send room message for transaction" << txnId;
+    });
+    // A discarded event is never sent, so stop listening. The request id stays in
+    // roomMessageRequestsInFlight: the user threw the event away, so don't post it again.
+    connect(room, &Room::pendingEventAboutToDiscard, context, [room, context, txnId](int index) {
+        const auto& pendingEvents = room->pendingEvents();
+        if (index < 0 || std::cmp_greater_equal(index, pendingEvents.size())
+            || pendingEvents[static_cast<size_t>(index)]->transactionId() != txnId)
+            return;
+        context->deleteLater();
+    });
 }
 
 void Connection::Private::consumeRoomData(SyncDataList&& roomDataList,
@@ -2088,16 +2143,19 @@ bool Connection::allSessionsSelfVerified(const QString& userId) const
     return (*d->cryptoMachine)->all_sessions_verified(stringToRust(userId));
 }
 
-void Connection::Private::runShareKey(Room* room, std::function<void()> then)
+void Connection::Private::runShareKey(Room* room, std::function<void()> then,
+                                      std::function<void()> onFailure)
 {
+    // The values the bridge expects: 0 = invited, 1 = joined, 2 = shared, 3 = world_readable.
+    // Without a (known) history visibility, "shared" applies, as per the spec.
     auto historyVisibilityEvent = room->currentState().get("m.room.history_visibility"_L1);
-    uint8_t visibility = 0;
+    uint8_t visibility = 2;
     if (historyVisibilityEvent) {
         auto visibilityString = historyVisibilityEvent->contentJson()["history_visibility"_L1].toString();
-        if (visibilityString == u"joined"_s) {
+        if (visibilityString == u"invited"_s) {
+            visibility = 0;
+        } else if (visibilityString == u"joined"_s) {
             visibility = 1;
-        } else if (visibilityString == u"shared"_s) {
-            visibility = 2;
         } else if (visibilityString == u"world_readable"_s) {
             visibility = 3;
         }
@@ -2105,7 +2163,9 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
 
     auto ids = stringsToRust(room->joinedMemberIds());
 
-    if (visibility == 0 || visibility == 3) {
+    // Invited users will be able to read messages sent while they are invited, unless only
+    // messages from the moment they join on are visible to them
+    if (visibility != 1) {
         room->currentState().queryAll([&ids](const RoomMemberEvent& e) {
             if (e.isInvite()) {
                 ids.push_back(stringToRust(e.stateKey()));
@@ -2113,11 +2173,11 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
         });
     }
 
-    auto sendKeys = [then, this, room, ids, visibility](){
+    auto sendKeys = [then, onFailure, this, room, ids, visibility](){
         auto requestsResult =
         (*cryptoMachine)->share_room_key(stringToRust(room->id()), ids, false, visibility);
         if (requestsResult->has_error()) {
-            // Not running then()
+            onFailure();
             Q_EMIT q->shareRoomKeyDone();
             return;
         }
@@ -2128,25 +2188,37 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
             return;
         }
         QList<QFuture<void>> futures;
+        const auto keyNotSent = std::make_shared<bool>(false);
         for (const auto& request : requests) {
             auto txnId = request.txn_id();
+            const auto eventType = stringFromRust(request.event_type());
 
-            futures.append(QFuture<void>(q->callApi<SendToDeviceJob>(stringFromRust(request.event_type()), stringFromRust(txnId),
+            futures.append(QFuture<void>(q->callApi<SendToDeviceJob>(eventType, stringFromRust(txnId),
                                         fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
                                             request.messages()))
-            .then([this, txnId, then](const auto& sendJob) {
+            .then([this, txnId](const auto& sendJob) {
                 (*cryptoMachine)->mark_to_device_as_sent(bytesToRust(sendJob->rawData()), txnId);
+            }, [eventType, keyNotSent](const auto& sendJob) {
+                qCWarning(E2EE) << "Failed to send" << eventType << "to devices:" << sendJob->errorString();
+                // Without a withheld notice, recipients just don't learn why they lack the key
+                if (eventType != "m.room_key.withheld"_L1)
+                    *keyNotSent = true;
             })));
         }
-        QtFuture::whenAll(futures.begin(), futures.end()).then([this, then](const auto &) {
-            then();
+        QtFuture::whenAll(futures.begin(), futures.end()).then([this, then, onFailure, keyNotSent](const auto &) {
+            // The crypto machine keeps unsent requests and returns them with the next attempt
+            // to share the key, e.g. when the user resends the message
+            if (*keyNotSent)
+                onFailure();
+            else
+                then();
             Q_EMIT q->shareRoomKeyDone();
         });
     };
 
     auto missingResult = (*cryptoMachine)->get_missing_sessions(ids);
     if (missingResult->has_error()) {
-        // Not running then()
+        onFailure();
         Q_EMIT q->shareRoomKeyDone();
         return;
     }
@@ -2158,9 +2230,15 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
     auto missingId = missing->id();
     q->callApi<ClaimKeysJob>(
          fromRustJson<QHash<UserId, QHash<QString, QString>>>(missing->one_time_keys()))
-        .then([this, missingId, ids, then, sendKeys](const auto& claimJob) mutable {
+        .then([this, missingId, sendKeys](const auto& claimJob) {
         (*cryptoMachine)->mark_keys_claim_as_sent(bytesToRust(claimJob->rawData()), missingId);
         sendKeys();
+    }, [this, onFailure](const auto& claimJob) {
+        // Without the claimed keys, devices that have no Olm session yet wouldn't get the room
+        // key; fail rather than send a message they couldn't decrypt
+        qCWarning(E2EE) << "Failed to claim one-time keys:" << claimJob->errorString();
+        onFailure();
+        Q_EMIT q->shareRoomKeyDone();
     });
 };
 
@@ -2177,13 +2255,14 @@ void Connection::Private::startKeyShare()
             startKeyShare();
         }, Qt::QueuedConnection);
     }, Qt::SingleShotConnection);
-    auto [room, then] = keyShareQueue.dequeue();
-    runShareKey(room, then);
+    auto [room, then, onFailure] = keyShareQueue.dequeue();
+    runShareKey(room, std::move(then), std::move(onFailure));
 }
 
-void Connection::shareRoomKey(Room* room, std::function<void()> then)
+void Connection::shareRoomKey(Room* room, std::function<void()> then,
+                              std::function<void()> onFailure)
 {
-    d->keyShareQueue.enqueue({room, then});
+    d->keyShareQueue.enqueue({ room, std::move(then), std::move(onFailure) });
     if (!d->keyShareRunning) {
         d->startKeyShare();
     }
