@@ -38,6 +38,8 @@ SyncJob::SyncJob(const QString& since, const Filter& filter, int timeout,
 
 BaseJob::Status SyncJob::prepareResult()
 {
+    // parseJson() appends to roomData; reset so a retried sync doesn't stack onto earlier data.
+    d = {};
     d.parseJson(jsonData());
     if (Q_LIKELY(d.unresolvedRooms().isEmpty()))
         return Success;
