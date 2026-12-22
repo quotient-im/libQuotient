@@ -49,6 +49,7 @@
 #include <QtCore/QRegularExpression>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QStringBuilder>
+#include <QtCore/QTimer>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlQuery>
 #include <QtNetwork/QDnsLookup>
@@ -668,52 +669,21 @@ void Connection::syncLoopIteration()
 
 void Connection::onSyncSuccess(SyncJob *syncJob)
 {
-    if (d->cryptoMachine) {
-        auto syncChangesResult =
-            (*d->cryptoMachine)->receive_sync_changes(bytesToRust(syncJob->rawData()));
-        if (!syncChangesResult->has_error()) {
-            auto syncChanges = syncChangesResult->value();
+    if (!d->cryptoMachine) { // Without E2EE, it's all very simple
+        processSyncData(syncJob->takeData());
+        d->concludeSync();
+        return;
+    }
 
-            if (syncChanges->secrets_received()) {
-                emit backupFinished(BackupResult::Success);
-            }
+    Q_ASSERT(d->cryptoMachine); // For the rest of the function
 
-            if (syncChanges->self_verified()) {
-                emit ownSessionVerified();
-            }
-
-            for (const auto &session : syncChanges->received_done_events()) {
-                emit receivedVerificationDone(stringFromRust(session));
-            }
-
-            for (const auto &key : syncChanges->keys()) {
-                if (const auto &r = room(stringFromRust(key.room_id()))) {
-                    r->newMegolmSession(stringFromRust(key.session_id()));
-                }
-            }
-
-            // A withheld notice doesn't make anything decryptable, but it explains why the events
-            // of that session can't be decrypted; retrying updates their decryptionFailure()
-            for (const auto &key : syncChanges->withheld_keys()) {
-                if (const auto &r = room(stringFromRust(key.room_id()))) {
-                    r->newMegolmSession(stringFromRust(key.session_id()));
-                }
-            }
-
-            for (auto &session : syncChanges->sessions()) {
-                auto keyVerificationSession =
-                    new KeyVerificationSession(stringFromRust(session.remote_user_id()),
-                                               stringFromRust(session.verification_id()),
-                                               stringFromRust(session.remote_device_id()), this);
-                emit newKeyVerificationSession(keyVerificationSession);
-            }
-        }
+    // Save syncData in the lambda, just in case receiveSyncChange() goes async and outlives syncJob
+    d->receiveCryptoSyncChanges(syncJob->rawData())
+        .then([this, syncData = syncJob->takeData()] mutable {
         emit allPrivateCSKeysAvailableChanged();
         emit isBackupDecryptionKeyAvailableChanged();
-    }
-    processSyncData(syncJob->takeData());
+        processSyncData(std::move(syncData));
 
-    if (d->cryptoMachine) {
         if ((*d->cryptoMachine)->has_pending_backup_key()) {
             d->initializeExistingBackup();
             importFromBackup();
@@ -745,12 +715,82 @@ void Connection::onSyncSuccess(SyncJob *syncJob)
                 });
             }
         }
+        d->concludeSync();
+    });
+}
+
+void Connection::Private::concludeSync()
+{
+    syncJob.clear();
+    lastSyncSuccessful = true;
+    emit q->isOnlineChanged();
+    emit q->syncDone();
+}
+
+void Connection::Private::processSyncChanges(const rust::Box<crypto::SyncChanges>& syncChanges)
+{
+    if (syncChanges->secrets_received()) {
+        emit q->backupFinished(BackupResult::Success);
     }
 
-    d->syncJob.clear();
-    d->lastSyncSuccessful = true;
-    emit isOnlineChanged();
-    emit syncDone();
+    if (syncChanges->self_verified()) {
+        emit q->ownSessionVerified();
+    }
+
+    for (const auto &session : syncChanges->received_done_events()) {
+        emit q->receivedVerificationDone(stringFromRust(session));
+    }
+
+    for (const auto &key : syncChanges->keys()) {
+        if (const auto &r = q->room(stringFromRust(key.room_id()))) {
+            r->newMegolmSession(stringFromRust(key.session_id()));
+        }
+    }
+
+    // A withheld notice doesn't make anything decryptable, but it explains why the events
+    // of that session can't be decrypted; retrying updates their decryptionFailure()
+    for (const auto &key : syncChanges->withheld_keys()) {
+        if (const auto &r = q->room(stringFromRust(key.room_id()))) {
+            r->newMegolmSession(stringFromRust(key.session_id()));
+        }
+    }
+
+    for (auto &session : syncChanges->sessions()) {
+        auto keyVerificationSession =
+            new KeyVerificationSession(stringFromRust(session.remote_user_id()),
+                                       stringFromRust(session.verification_id()),
+                                       stringFromRust(session.remote_device_id()), q);
+        emit q->newKeyVerificationSession(keyVerificationSession);
+    }
+}
+
+QFuture<void> Connection::Private::receiveCryptoSyncChanges(const QByteArray &rawData)
+{
+    QPromise<void> pr;
+    auto f = pr.future();
+    // This is a recursive lambda that re-executes itself with QTimer::singleShot();
+    // on success, or after MaxAttempts, it settles the promise
+    [this, rawData, p = std::move(pr), attempt = 1](this auto &&self) {
+        // TODO: migrate to QCoro
+        static constexpr auto MaxAttempts = 3;
+
+        auto result = (*cryptoMachine)->receive_sync_changes(bytesToRust(rawData));
+        if (!result->has_error()) {
+            processSyncChanges(result->value());
+            p.finish();
+        } else if (attempt < MaxAttempts) {
+            qCWarning(E2EE).noquote() << "Attempt" << attempt
+                                      << "to process encryption state changes from the sync failed:"
+                                      << stringFromRust(result->error_string());
+            ++attempt;
+            QTimer::singleShot(std::chrono::milliseconds(500), q, std::move(self));
+        } else {
+            qCCritical(E2EE) << "Could not process the encryption data of the sync response,"
+                             << "continuing without it; room keys in it are lost";
+            p.finish();
+        }
+    }();
+    return f;
 }
 
 void Connection::processSyncData(SyncData&& data, bool fromCache)

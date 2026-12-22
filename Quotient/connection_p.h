@@ -194,6 +194,18 @@ public:
     //! Called when the server says that the backup being uploaded to isn't the current one
     void handleBackupVersionChange();
 
+    void concludeSync();
+
+    //! \brief Receive sync changes into the crypto machine, retrying locally on failure
+    //!
+    //! The first attempt runs synchronously; on failure, up to 2 retries follow, 0.5 s apart.
+    //! \return a future that becomes ready once the crypto machine has settled with the changes
+    //!         (processed successfully, or given up on)
+    QFuture<void> receiveCryptoSyncChanges(const QByteArray& rawData);
+
+    //! \brief Feed sync changes into the crypto machine, emitting the resulting signals
+    void processSyncChanges(const rust::Box<crypto::SyncChanges>& syncChanges);
+
     QFuture<void> setupPicklingKey();
     bool setupCryptoMachine(const QByteArray& picklingKey);
     void sendRoomMessageRequest(Room* room, const QString& requestId, RoomEventPtr event);
