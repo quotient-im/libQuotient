@@ -1498,6 +1498,23 @@ void Room::setJoinRule(JoinRule newRule, const QList<QString>& allowedRooms)
     // in the UI with the *current* value, which is not the *new* value.
 }
 
+HistoryVisibility Room::historyVisibility() const
+{
+    return currentState().content<RoomHistoryVisibilityEvent>().value;
+}
+
+void Room::setHistoryVisibility(HistoryVisibility newVisibility)
+{
+    if (memberEffectivePowerLevel() < powerLevelFor<RoomHistoryVisibilityEvent>()) {
+        qCWarning(MAIN) << "Insufficient power level to change the history visibility of room"
+                        << objectName();
+        return;
+    }
+
+    setState<RoomHistoryVisibilityEvent>(newVisibility);
+    // NB: Not emitting the change signal here; the actual change will come back in the next /sync
+}
+
 int Room::memberEffectivePowerLevel(const UserId& memberId) const
 {
     auto actualMemberId = memberId.isEmpty() ? connection()->userId() : memberId;
@@ -3003,6 +3020,14 @@ Room::Change Room::Private::processStateEvent(const RoomEvent& curEvent,
                 oldJRE && oldJRE->content().joinRule != evt.content().joinRule
             ) {
                 emit q->joinRuleChanged();
+            }
+            return Change::Other;
+        },
+        [this, oldEvent](const RoomHistoryVisibilityEvent& evt) {
+            if (const auto* oldHVE = static_cast<const RoomHistoryVisibilityEvent*>(oldEvent);
+                oldHVE && oldHVE->historyVisibility() != evt.historyVisibility())
+            {
+                emit q->historyVisibilityChanged();
             }
             return Change::Other;
         },

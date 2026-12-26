@@ -26,6 +26,8 @@ DEFINE_SIMPLE_STATE_EVENT(RoomTopicEvent, "m.room.topic", QString, topic,
                           "topic")
 DEFINE_SIMPLE_STATE_EVENT(RoomPinnedEventsEvent, "m.room.pinned_events",
                           QStringList, pinnedEvents, "pinned")
+DEFINE_SIMPLE_STATE_EVENT(RoomHistoryVisibilityEvent, "m.room.history_visibility",
+                          HistoryVisibility, historyVisibility, "history_visibility")
 
 class QUOTIENT_API RoomServerAclEvent : public StateEvent {
 public:
