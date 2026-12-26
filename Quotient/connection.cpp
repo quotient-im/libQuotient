@@ -34,6 +34,7 @@
 
 #include "events/directchatevent.h"
 #include "events/encryptionevent.h"
+#include "events/simplestateevents.h"
 #include "jobs/downloadfilejob.h"
 #include "jobs/mediathumbnailjob.h"
 
@@ -2090,36 +2091,22 @@ bool Connection::allSessionsSelfVerified(const QString& userId) const
 
 void Connection::Private::runShareKey(Room* room, std::function<void()> then)
 {
-    // The values the bridge expects: 0 = invited, 1 = joined, 2 = shared, 3 = world_readable.
-    // Without a (known) history visibility, "shared" applies, as per the spec.
-    auto historyVisibilityEvent = room->currentState().get("m.room.history_visibility"_L1);
-    uint8_t visibility = 2;
-    if (historyVisibilityEvent) {
-        auto visibilityString = historyVisibilityEvent->contentJson()["history_visibility"_L1].toString();
-        if (visibilityString == u"invited"_s) {
-            visibility = 0;
-        } else if (visibilityString == u"joined"_s) {
-            visibility = 1;
-        } else if (visibilityString == u"world_readable"_s) {
-            visibility = 3;
+    const auto visibility = room->historyVisibility();
+
+    rust::Vec<rust::String> ids{};
+    room->currentState().queryAll([&ids, visibility](const RoomMemberEvent &e) {
+        if (e.membership() == Membership::Join
+            || (e.isInvite() && visibility != HistoryVisibility::Joined)) {
+            // Invited users will be able to read messages sent while they are invited, unless only
+            // messages from the moment they join on are visible to them
+            ids.push_back(stringToRust(e.stateKey()));
         }
-    }
+    });
 
-    auto ids = stringsToRust(room->joinedMemberIds());
-
-    // Invited users will be able to read messages sent while they are invited, unless only
-    // messages from the moment they join on are visible to them
-    if (visibility != 1) {
-        room->currentState().queryAll([&ids](const RoomMemberEvent& e) {
-            if (e.isInvite()) {
-                ids.push_back(stringToRust(e.stateKey()));
-            }
-        });
-    }
-
-    auto sendKeys = [then, this, room, ids, visibility](){
-        auto requestsResult =
-        (*cryptoMachine)->share_room_key(stringToRust(room->id()), ids, false, visibility);
+    auto sendKeys = [then, this, room, ids, visibility]() {
+        auto requestsResult = (*cryptoMachine)
+                                  ->share_room_key(stringToRust(room->id()), ids, false,
+                                                   std::to_underlying(visibility));
         if (requestsResult->has_error()) {
             // Not running then()
             Q_EMIT q->shareRoomKeyDone();
