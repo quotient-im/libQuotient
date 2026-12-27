@@ -214,6 +214,11 @@ Q_ENUM_NS(JoinRule)
 QUO_META_ENUM(JoinRule, JoinRule::Public, "public"_L1, "knock"_L1, "invite"_L1, "private"_L1,
               "restricted"_L1, "knock_restricted"_L1)
 
+enum class HistoryVisibility : uint8_t { Invited = 0, Joined, Shared, WorldReadable };
+Q_ENUM_NS(HistoryVisibility)
+QUO_META_ENUM(HistoryVisibility, HistoryVisibility::Shared, "invited"_L1, "joined"_L1,
+              "shared"_L1, "world_readable"_L1)
+
 } // namespace Quotient
 Q_DECLARE_OPERATORS_FOR_FLAGS(Quotient::MembershipMask)
 Q_DECLARE_OPERATORS_FOR_FLAGS(Quotient::JoinStates)

@@ -4,10 +4,26 @@
 
 namespace Quotient {
 
+//! \brief The value used for default-initializing a value of type \p T
+//!
+//! For enumerations serialized via `MetaEnum`, this is its `defaultValue` (e.g. the default
+//! the Matrix specification mandates for the corresponding state event); for everything else,
+//! value-initialization applies.
+template <typename T>
+struct DefaultValue {
+    static T value() { return {}; }
+};
+
+template <typename T>
+    requires Serializable_Enum<T>
+struct DefaultValue<T> {
+    static constexpr T value() { return MetaEnum<T>::defaultValue; }
+};
+
 namespace EventContent {
     template <typename T, const QLatin1String& KeyStr>
     struct SingleKeyValue {
-        Q_IMPLICIT SingleKeyValue(const T& v = {}) : value(v) {}
+        Q_IMPLICIT SingleKeyValue(const T& v = DefaultValue<T>::value()) : value(v) {}
         Q_IMPLICIT SingleKeyValue(T&& v) : value(std::move(v)) {}
         T value;
     };
