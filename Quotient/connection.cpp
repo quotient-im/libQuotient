@@ -769,21 +769,24 @@ QFuture<void> Connection::Private::receiveCryptoSyncChanges(const QByteArray &ra
     QPromise<void> pr;
     auto f = pr.future();
     // This is a recursive lambda that re-executes itself with QTimer::singleShot();
-    // on success, or after MaxAttempts, it settles the promise
-    [this, rawData, p = std::move(pr), attempt = 1](this auto &&self) {
+    // on success, or after MaxAttempts, it settles the promise.
+    // NB: cp = this is to work around the GCC 15 ICE when trying to check access to outer-this
+    //     pointer members
+    [cp = this, rawData, p = std::move(pr), attempt = 1](this auto &&self) {
+        static_assert(!std::is_const_v<decltype(self)>); // We need to move it, so just in case
         // TODO: migrate to QCoro
         static constexpr auto MaxAttempts = 3;
 
-        auto result = (*cryptoMachine)->receive_sync_changes(bytesToRust(rawData));
+        auto result = (*cp->cryptoMachine)->receive_sync_changes(bytesToRust(rawData));
         if (!result->has_error()) {
-            processSyncChanges(result->value());
+            cp->processSyncChanges(result->value());
             p.finish();
         } else if (attempt < MaxAttempts) {
             qCWarning(E2EE).noquote() << "Attempt" << attempt
                                       << "to process encryption state changes from the sync failed:"
                                       << stringFromRust(result->error_string());
             ++attempt;
-            QTimer::singleShot(std::chrono::milliseconds(500), q, std::move(self));
+            QTimer::singleShot(std::chrono::milliseconds(500), cp->q, std::move(self));
         } else {
             qCCritical(E2EE) << "Could not process the encryption data of the sync response,"
                              << "continuing without it; room keys in it are lost";
