@@ -768,8 +768,11 @@ public Q_SLOTS:
     //! \internal
     void shareRoomKey(Room* room, std::function<void()> then);
     QString encryptRoomEvent(Room* room, const QByteArray& content, const QString& type);
-    //! Returns the JSON of the decrypted event, or why it could not be decrypted
-    std::expected<QString, DecryptionFailure> decryptRoomEvent(Room* room, const QByteArray& event);
+
+    //! \internal
+    //! \return JSON of the decrypted event, or why it could not be decrypted
+    std::expected<QString, DecryptionFailure> decryptRoomEvent(const Room *room,
+                                                               const QByteArray &event);
 
     //! \internal
     void receiveVerificationEvent(const QByteArray& fullJson);

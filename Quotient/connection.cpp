@@ -2222,8 +2222,8 @@ DecryptionFailure toDecryptionFailure(DecryptionErrorKind kind, const QString& w
     }
 }
 
-std::expected<QString, DecryptionFailure> Connection::decryptRoomEvent(Room* room,
-                                                                       const QByteArray& event)
+std::expected<QString, DecryptionFailure> Connection::decryptRoomEvent(const Room *room,
+                                                                       const QByteArray &event)
 {
     if (!d->cryptoMachine) {
         return std::unexpected(DecryptionFailure::Other);

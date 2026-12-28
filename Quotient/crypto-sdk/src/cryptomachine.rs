@@ -335,7 +335,7 @@ impl RoomDecryptionResult {
     }
 
     pub(crate) fn error_string(&self) -> String {
-        self.0.as_ref().err().map(|error| error.to_string()).unwrap_or_default()
+    self.0.as_ref().err().map(ToString::to_string).unwrap_or_default()
     }
 
     pub(crate) fn error_kind(&self) -> DecryptionErrorKind {
