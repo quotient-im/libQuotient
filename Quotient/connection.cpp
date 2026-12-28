@@ -692,6 +692,14 @@ void Connection::onSyncSuccess(SyncJob *syncJob)
                 }
             }
 
+            // A withheld notice doesn't make anything decryptable, but it explains why the events
+            // of that session can't be decrypted; retrying updates their decryptionFailure()
+            for (const auto &key : syncChanges->withheld_keys()) {
+                if (const auto &r = room(stringFromRust(key.room_id()))) {
+                    r->newMegolmSession(stringFromRust(key.session_id()));
+                }
+            }
+
             for (auto &session : syncChanges->sessions()) {
                 auto keyVerificationSession =
                     new KeyVerificationSession(stringFromRust(session.remote_user_id()),
@@ -2189,15 +2197,60 @@ QString Connection::encryptRoomEvent(Room* room, const QByteArray& content, cons
     return stringFromRust(result->value());
 }
 
-QString Connection::decryptRoomEvent(Room* room, const QByteArray& event)
+DecryptionFailure toDecryptionFailure(DecryptionErrorKind kind, const QString& withheldCode)
+{
+    switch (kind) {
+    case DecryptionErrorKind::MissingKey:
+        return DecryptionFailure::MissingKey;
+    case DecryptionErrorKind::UnknownMessageIndex:
+        return DecryptionFailure::UnknownMessageIndex;
+    case DecryptionErrorKind::Withheld: {
+        static const QHash<QString, DecryptionFailure> withheldCodes{
+            { u"m.unverified"_s, DecryptionFailure::WithheldUnverified },
+            { u"m.blacklisted"_s, DecryptionFailure::WithheldBlacklisted },
+            { u"m.unauthorised"_s, DecryptionFailure::WithheldUnauthorised },
+            { u"m.unavailable"_s, DecryptionFailure::WithheldUnavailable },
+            { u"m.no_olm"_s, DecryptionFailure::WithheldNoOlm },
+            { u"m.history_not_shared"_s, DecryptionFailure::WithheldHistoryNotShared },
+            { u"io.element.msc4268.history_not_shared"_s,
+              DecryptionFailure::WithheldHistoryNotShared },
+        };
+        return withheldCodes.value(withheldCode, DecryptionFailure::WithheldOther);
+    }
+    default:
+        return DecryptionFailure::Other;
+    }
+}
+
+std::expected<QString, DecryptionFailure> Connection::decryptRoomEvent(const Room *room,
+                                                                       const QByteArray &event)
 {
     if (!d->cryptoMachine) {
-        return {};
+        return std::unexpected(DecryptionFailure::Other);
     }
 
     auto result = (*d->cryptoMachine)->decrypt_room_event(stringToRust(room->id()), bytesToRust(event));
     if (result->has_error()) {
-        return {};
+        const auto eventId = QJsonDocument::fromJson(event)["event_id"_L1].toString();
+        const auto error = stringFromRust(result->error_string());
+        switch (result->error_kind()) {
+        case DecryptionErrorKind::MissingKey:
+            qCWarning(E2EE) << "No key (yet) to decrypt" << eventId << "in" << room->id();
+            break;
+        case DecryptionErrorKind::Withheld:
+            qCWarning(E2EE).noquote() << "The key to decrypt" << eventId << "in" << room->id()
+                                      << "was withheld:" << error;
+            break;
+        case DecryptionErrorKind::UnknownMessageIndex:
+            qCWarning(E2EE).noquote() << "The key to decrypt" << eventId << "in" << room->id()
+                                      << "is only known from a later message on:" << error;
+            break;
+        default:
+            qCWarning(E2EE).noquote() << "Failed to decrypt" << eventId << "in" << room->id()
+                                      << "-" << error;
+        }
+        return std::unexpected(
+            toDecryptionFailure(result->error_kind(), stringFromRust(result->withheld_code())));
     }
     return stringFromRust(result->value());
 }

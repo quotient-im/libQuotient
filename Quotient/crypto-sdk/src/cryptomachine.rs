@@ -3,7 +3,7 @@
 
 use crate::{
     encryption_info::EncryptionInfo,
-    ffi::InitError,
+    ffi::{DecryptionErrorKind, InitError},
     request::{
         ConfirmRequests, KeyVerificationRequest, KeysClaimRequest, OutgoingKeyVerificationRequest,
         ToDeviceRequest,
@@ -99,6 +99,7 @@ pub(crate) struct SyncChanges {
     secrets_received: bool,
     self_verified: bool,
     received_done_events: Vec<String>,
+    withheld_keys: Vec<Key>,
 }
 
 pub(crate) enum SyncChangesResult {
@@ -144,6 +145,11 @@ impl SyncChanges {
 
     pub(crate) fn received_done_events(&self) -> Vec<String> {
         self.received_done_events.clone()
+    }
+
+    /// Sessions for which a m.room_key.withheld notice arrived with this sync
+    pub(crate) fn withheld_keys(&self) -> Vec<Key> {
+        self.withheld_keys.clone()
     }
 }
 
@@ -318,6 +324,47 @@ impl StringResult {
         } else {
             false
         }
+    }
+}
+
+pub(crate) struct RoomDecryptionResult(Result<String, Box<dyn Error>>);
+
+impl RoomDecryptionResult {
+    pub(crate) fn has_error(&self) -> bool {
+        self.0.is_err()
+    }
+
+    pub(crate) fn error_string(&self) -> String {
+    self.0.as_ref().err().map(ToString::to_string).unwrap_or_default()
+    }
+
+    pub(crate) fn error_kind(&self) -> DecryptionErrorKind {
+        use matrix_sdk_crypto::{MegolmError, vodozemac::megolm::DecryptionError};
+        let Err(error) = &self.0 else {
+            return DecryptionErrorKind::NoError;
+        };
+        match error.downcast_ref::<MegolmError>() {
+            Some(MegolmError::MissingRoomKey(None)) => DecryptionErrorKind::MissingKey,
+            // Also used when only a later part of the session is known and the rest is withheld
+            Some(MegolmError::MissingRoomKey(Some(_))) => DecryptionErrorKind::Withheld,
+            Some(MegolmError::Decryption(DecryptionError::UnknownMessageIndex(..))) => {
+                DecryptionErrorKind::UnknownMessageIndex
+            }
+            _ => DecryptionErrorKind::Other,
+        }
+    }
+
+    /// The m.room_key.withheld code if the error kind is Withheld, otherwise an empty string
+    pub(crate) fn withheld_code(&self) -> String {
+        use matrix_sdk_crypto::MegolmError;
+        match self.0.as_ref().err().and_then(|error| error.downcast_ref::<MegolmError>()) {
+            Some(MegolmError::MissingRoomKey(Some(code))) => code.as_str().to_owned(),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn value(&self) -> String {
+        self.0.as_ref().ok().cloned().unwrap_or_default()
     }
 }
 
@@ -529,6 +576,33 @@ impl EncryptionInfoResult {
             panic!()
         }
     }
+}
+
+/// The session that a m.room_key.withheld notice is about, if the event is one
+///
+/// The crypto machine has already stored the notice; this is only to find the events whose
+/// decryption failure is now explained by it.
+fn withheld_session(raw: &Raw<AnyToDeviceEvent>) -> Option<Key> {
+    #[derive(Deserialize)]
+    struct Content {
+        room_id: Option<String>,
+        session_id: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Event {
+        #[serde(rename = "type")]
+        event_type: String,
+        content: Content,
+    }
+    let event = raw.deserialize_as_unchecked::<Event>().ok()?;
+    if event.event_type != "m.room_key.withheld" && event.event_type != "org.matrix.room_key.withheld" {
+        return None;
+    }
+    // Notices for m.no_olm don't refer to a particular session
+    Some(Key {
+        room_id: event.content.room_id?,
+        session_id: event.content.session_id?,
+    })
 }
 
 macro_rules! crypto_machine {
@@ -766,11 +840,17 @@ impl CryptoMachine {
             let mut secrets_received = false;
             let mut self_verified = false;
             let mut received_done_events = vec![];
+            let mut withheld_keys = vec![];
             for to_device_event in changes.0 {
                 // NOTE: Do not use the question mark operator in for loop.
                 match to_device_event {
                     ProcessedToDeviceEvent::Decrypted { raw, .. }
-                    | ProcessedToDeviceEvent::PlainText(raw) => match raw.deserialize() {
+                    | ProcessedToDeviceEvent::PlainText(raw) => {
+                        if let Some(key) = withheld_session(&raw) {
+                            withheld_keys.push(key);
+                            continue;
+                        }
+                        match raw.deserialize() {
                         Ok(AnyToDeviceEvent::KeyVerificationRequest(request)) => {
                             if let Some(request) = machine.get_verification_request(
                                 &request.sender,
@@ -801,7 +881,8 @@ impl CryptoMachine {
                         Err(error) => {
                             error!("Failed to deserialize to_device event: {}", error);
                         }
-                    },
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -818,6 +899,7 @@ impl CryptoMachine {
                 secrets_received,
                 self_verified,
                 received_done_events,
+                withheld_keys,
             }))
         });
         Box::new(match result {
@@ -958,20 +1040,12 @@ impl CryptoMachine {
         &mut self,
         room_id: String,
         json: String,
-    ) -> Box<StringResult> {
+    ) -> Box<RoomDecryptionResult> {
         let result: Result<String, Box<dyn Error>> = self.runtime.block_on(async {
             let room_id = RoomId::parse(room_id)?;
-            let machine = crypto_machine!(self);
-            if !machine
-                .is_room_key_available(&{ serde_json::from_str(json.as_str())? }, &room_id)
-                .await
-                .unwrap_or(false)
-            {
-                return Err("No room key available".into());
-            }
-            let event = machine
+            let event = crypto_machine!(self)
                 .decrypt_room_event(
-                    &{ serde_json::from_str(json.as_str())? },
+                    &serde_json::from_str(json.as_str())?,
                     &room_id,
                     &DecryptionSettings {
                         sender_device_trust_requirement: TrustRequirement::Untrusted,
@@ -980,14 +1054,7 @@ impl CryptoMachine {
                 .await?;
             Ok(serde_json::to_string(&event.event)?)
         });
-        Box::new(match result {
-            Ok(event) => StringResult::Ok(event),
-            Err(error) => {
-                // This happens if we don't have the key
-                // error!("Failed to process decrypt_room_event: {:?}", error);
-                StringResult::Err(error)
-            }
-        })
+        Box::new(RoomDecryptionResult(result))
     }
 
     pub(crate) fn update_tracked_users(&mut self, user_ids: Vec<String>) {
