@@ -56,7 +56,12 @@ public:
     QMetaObject::Connection syncLoopConnection {};
     int syncTimeout = -1;
     std::optional<rust::Box<crypto::CryptoMachine>> cryptoMachine;
-    QQueue<std::pair<Room *, std::function<void()>>> keyShareQueue;
+    struct KeyShareRequest {
+        Room* room;
+        std::function<void()> then;
+        std::function<void()> onFailure;
+    };
+    QQueue<KeyShareRequest> keyShareQueue;
     bool keyShareRunning = false;
 
     GetCapabilitiesJob::Capabilities capabilities{};
@@ -91,6 +96,8 @@ public:
     }
 
     bool isHandlingOutgoing = false;
+    //! Ids of RoomMessage requests posted to a room but not yet confirmed by the server
+    QSet<QString> roomMessageRequestsInFlight;
 
     unsigned int lastScheduledRequest = 0;
     bool isBeingDestructed = false;
@@ -184,10 +191,25 @@ public:
     void monitorSas(KeyVerificationSession *session);
 
     void initializeExistingBackup();
+    //! Called when the server says that the backup being uploaded to isn't the current one
+    void handleBackupVersionChange();
+
+    void concludeSync();
+
+    //! \brief Receive sync changes into the crypto machine, retrying locally on failure
+    //!
+    //! The first attempt runs synchronously; on failure, up to 2 retries follow, 0.5 s apart.
+    //! \return a future that becomes ready once the crypto machine has settled with the changes
+    //!         (processed successfully, or given up on)
+    QFuture<void> receiveCryptoSyncChanges(const QByteArray& rawData);
+
+    //! \brief Feed sync changes into the crypto machine, emitting the resulting signals
+    void processSyncChanges(const rust::Box<crypto::SyncChanges>& syncChanges);
 
     QFuture<void> setupPicklingKey();
     bool setupCryptoMachine(const QByteArray& picklingKey);
-    void runShareKey(Room* room, std::function<void()>);
+    void sendRoomMessageRequest(Room* room, const QString& requestId, RoomEventPtr event);
+    void runShareKey(Room* room, std::function<void()> then, std::function<void()> onFailure);
     void startKeyShare();
 
     QString databaseDir() const;

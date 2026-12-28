@@ -49,6 +49,7 @@
 #include <QtCore/QRegularExpression>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QStringBuilder>
+#include <QtCore/QTimer>
 #include <QtSql/QSqlDatabase>
 #include <QtSql/QSqlQuery>
 #include <QtNetwork/QDnsLookup>
@@ -668,52 +669,21 @@ void Connection::syncLoopIteration()
 
 void Connection::onSyncSuccess(SyncJob *syncJob)
 {
-    if (d->cryptoMachine) {
-        auto syncChangesResult =
-            (*d->cryptoMachine)->receive_sync_changes(bytesToRust(syncJob->rawData()));
-        if (!syncChangesResult->has_error()) {
-            auto syncChanges = syncChangesResult->value();
+    if (!d->cryptoMachine) { // Without E2EE, it's all very simple
+        processSyncData(syncJob->takeData());
+        d->concludeSync();
+        return;
+    }
 
-            if (syncChanges->secrets_received()) {
-                emit backupFinished(BackupResult::Success);
-            }
+    Q_ASSERT(d->cryptoMachine); // For the rest of the function
 
-            if (syncChanges->self_verified()) {
-                emit ownSessionVerified();
-            }
-
-            for (const auto &session : syncChanges->received_done_events()) {
-                emit receivedVerificationDone(stringFromRust(session));
-            }
-
-            for (const auto &key : syncChanges->keys()) {
-                if (const auto &r = room(stringFromRust(key.room_id()))) {
-                    r->newMegolmSession(stringFromRust(key.session_id()));
-                }
-            }
-
-            // A withheld notice doesn't make anything decryptable, but it explains why the events
-            // of that session can't be decrypted; retrying updates their decryptionFailure()
-            for (const auto &key : syncChanges->withheld_keys()) {
-                if (const auto &r = room(stringFromRust(key.room_id()))) {
-                    r->newMegolmSession(stringFromRust(key.session_id()));
-                }
-            }
-
-            for (auto &session : syncChanges->sessions()) {
-                auto keyVerificationSession =
-                    new KeyVerificationSession(stringFromRust(session.remote_user_id()),
-                                               stringFromRust(session.verification_id()),
-                                               stringFromRust(session.remote_device_id()), this);
-                emit newKeyVerificationSession(keyVerificationSession);
-            }
-        }
+    // Save syncData in the lambda, just in case receiveSyncChange() goes async and outlives syncJob
+    d->receiveCryptoSyncChanges(syncJob->rawData())
+        .then([this, syncData = syncJob->takeData()] mutable {
         emit allPrivateCSKeysAvailableChanged();
         emit isBackupDecryptionKeyAvailableChanged();
-    }
-    processSyncData(syncJob->takeData());
+        processSyncData(std::move(syncData));
 
-    if (d->cryptoMachine) {
         if ((*d->cryptoMachine)->has_pending_backup_key()) {
             d->initializeExistingBackup();
             importFromBackup();
@@ -727,19 +697,103 @@ void Connection::onSyncSuccess(SyncJob *syncJob)
                 auto request = requestResult->value();
                 callApi<PutRoomKeysJob>(stringFromRust(request->version()),
                                         fromRustJson<QHash<RoomId, RoomKeyBackup>>(request->rooms()))
-                    .onResult([this, transaction_id = request->transaction_id()](const auto &job) {
+                    .then([this, transaction_id = request->transaction_id()](const auto &job) {
                     d->isUploadingKeysToBackup = false;
                     (*d->cryptoMachine)
                         ->mark_keys_backup_as_sent(bytesToRust(job->rawData()), transaction_id);
+                }, [this](const auto& job) {
+                    d->isUploadingKeysToBackup = false;
+                    // Another client replaced or deleted the backup; uploading to this version
+                    // would keep failing
+                    if (const auto errcode =
+                            QJsonDocument::fromJson(job->rawData()).object()["errcode"_L1].toString();
+                        errcode == "M_WRONG_ROOM_KEYS_VERSION"_L1 || errcode == "M_NOT_FOUND"_L1)
+                        d->handleBackupVersionChange();
+                    else
+                        qCWarning(E2EE) << "Failed to upload room keys to the backup:"
+                                        << job->errorString();
                 });
             }
         }
+        d->concludeSync();
+    });
+}
+
+void Connection::Private::concludeSync()
+{
+    syncJob.clear();
+    lastSyncSuccessful = true;
+    emit q->isOnlineChanged();
+    emit q->syncDone();
+}
+
+void Connection::Private::processSyncChanges(const rust::Box<crypto::SyncChanges>& syncChanges)
+{
+    if (syncChanges->secrets_received()) {
+        emit q->backupFinished(BackupResult::Success);
     }
 
-    d->syncJob.clear();
-    d->lastSyncSuccessful = true;
-    emit isOnlineChanged();
-    emit syncDone();
+    if (syncChanges->self_verified()) {
+        emit q->ownSessionVerified();
+    }
+
+    for (const auto &session : syncChanges->received_done_events()) {
+        emit q->receivedVerificationDone(stringFromRust(session));
+    }
+
+    for (const auto &key : syncChanges->keys()) {
+        if (const auto &r = q->room(stringFromRust(key.room_id()))) {
+            r->newMegolmSession(stringFromRust(key.session_id()));
+        }
+    }
+
+    // A withheld notice doesn't make anything decryptable, but it explains why the events
+    // of that session can't be decrypted; retrying updates their decryptionFailure()
+    for (const auto &key : syncChanges->withheld_keys()) {
+        if (const auto &r = q->room(stringFromRust(key.room_id()))) {
+            r->newMegolmSession(stringFromRust(key.session_id()));
+        }
+    }
+
+    for (auto &session : syncChanges->sessions()) {
+        auto keyVerificationSession =
+            new KeyVerificationSession(stringFromRust(session.remote_user_id()),
+                                       stringFromRust(session.verification_id()),
+                                       stringFromRust(session.remote_device_id()), q);
+        emit q->newKeyVerificationSession(keyVerificationSession);
+    }
+}
+
+QFuture<void> Connection::Private::receiveCryptoSyncChanges(const QByteArray &rawData)
+{
+    QPromise<void> pr;
+    auto f = pr.future();
+    // This is a recursive lambda that re-executes itself with QTimer::singleShot();
+    // on success, or after MaxAttempts, it settles the promise.
+    // NB: cp = this is to work around the GCC 15 ICE when trying to check access to outer-this
+    //     pointer members
+    [cp = this, rawData, p = std::move(pr), attempt = 1](this auto &&self) {
+        static_assert(!std::is_const_v<decltype(self)>); // We need to move it, so just in case
+        // TODO: migrate to QCoro
+        static constexpr auto MaxAttempts = 3;
+
+        auto result = (*cp->cryptoMachine)->receive_sync_changes(bytesToRust(rawData));
+        if (!result->has_error()) {
+            cp->processSyncChanges(result->value());
+            p.finish();
+        } else if (attempt < MaxAttempts) {
+            qCWarning(E2EE).noquote() << "Attempt" << attempt
+                                      << "to process encryption state changes from the sync failed:"
+                                      << stringFromRust(result->error_string());
+            ++attempt;
+            QTimer::singleShot(std::chrono::milliseconds(500), cp->q, std::move(self));
+        } else {
+            qCCritical(E2EE) << "Could not process the encryption data of the sync response,"
+                             << "continuing without it; room keys in it are lost";
+            p.finish();
+        }
+    }();
+    return f;
 }
 
 void Connection::processSyncData(SyncData&& data, bool fromCache)
@@ -772,6 +826,15 @@ void Connection::Private::processOutgoingRequests()
         return;
     }
     QList<QFuture<void>> futures;
+    const auto anyFailed = std::make_shared<bool>(false);
+    const auto onFailure = [anyFailed](const auto& job) {
+        qCWarning(E2EE) << "Outgoing crypto request" << job << "failed:" << job->errorString();
+        *anyFailed = true;
+    };
+    const auto checkMarked = [anyFailed](bool marked) {
+        if (!marked)
+            *anyFailed = true;
+    };
     for (const auto &request : requests) {
         const auto id = stringFromRust(request.id());
         const auto type = request.request_type();
@@ -784,10 +847,10 @@ void Connection::Private::processOutgoingRequests()
                                               : std::optional(fromJson<DeviceKeys>(deviceKeys)),
                          fromRustJson<OneTimeKeys>(request.keys_upload_one_time_keys()),
                          fromRustJson<OneTimeKeys>(request.keys_upload_fallback_keys()))
-                        .then([id, this](const auto& job) {
-                    (*cryptoMachine)
-                        ->mark_keys_upload_as_sent(bytesToRust(job->rawData()), stringToRust(id));
-                })));
+                        .then([id, this, checkMarked](const auto& job) {
+                    checkMarked((*cryptoMachine)
+                        ->mark_keys_upload_as_sent(bytesToRust(job->rawData()), stringToRust(id)));
+                }, onFailure)));
                 break;
             }
             case OutgoingRequestType::KeysQuery: {
@@ -796,11 +859,11 @@ void Connection::Private::processOutgoingRequests()
                     q->callApi<QueryKeysJob>(fromRustJson<QHash<UserId, QStringList>>(
                                                  request.keys_query_device_keys()),
                                              timeout > 0 ? timeout : std::optional<int>())
-                        .then([id, this](const auto& job) {
+                        .then([id, this, checkMarked](const auto& job) {
                     emit q->finishedQueryingKeys();
-                    (*cryptoMachine)
-                        ->mark_keys_query_as_sent(bytesToRust(job->rawData()), stringToRust(id));
-                })));
+                    checkMarked((*cryptoMachine)
+                        ->mark_keys_query_as_sent(bytesToRust(job->rawData()), stringToRust(id)));
+                }, onFailure)));
                 break;
             }
             case OutgoingRequestType::KeysClaim: {
@@ -809,10 +872,10 @@ void Connection::Private::processOutgoingRequests()
                     q->callApi<ClaimKeysJob>(fromRustJson<QHash<UserId, QHash<QString, QString>>>(
                                                  request.keys_claim_one_time_keys()),
                                              timeout > 0 ? timeout : std::optional<int>())
-                        .then([id, this](const auto& job) {
-                    (*cryptoMachine)
-                        ->mark_keys_claim_as_sent(bytesToRust(job->rawData()), stringToRust(id));
-                })));
+                        .then([id, this, checkMarked](const auto& job) {
+                    checkMarked((*cryptoMachine)
+                        ->mark_keys_claim_as_sent(bytesToRust(job->rawData()), stringToRust(id)));
+                }, onFailure)));
                 break;
             }
             case OutgoingRequestType::ToDevice: {
@@ -822,10 +885,10 @@ void Connection::Private::processOutgoingRequests()
                                        stringFromRust(request.to_device_txn_id()),
                                        fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
                                            request.to_device_messages()))
-                                      .then([id, this](const auto& job) {
-                    (*cryptoMachine)
-                        ->mark_to_device_as_sent(bytesToRust(job->rawData()), stringToRust(id));
-                })));
+                                      .then([id, this, checkMarked](const auto& job) {
+                    checkMarked((*cryptoMachine)
+                        ->mark_to_device_as_sent(bytesToRust(job->rawData()), stringToRust(id)));
+                }, onFailure)));
                 break;
             }
             case OutgoingRequestType::SignatureUpload: {
@@ -833,40 +896,100 @@ void Connection::Private::processOutgoingRequests()
                     QFuture<void>(q->callApi<UploadCrossSigningSignaturesJob>(
                                        fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
                                            request.upload_signature_signed_keys()))
-                                      .then([this, id](const auto& job) {
-                    (*cryptoMachine)
+                                      .then([this, id, checkMarked](const auto& job) {
+                    checkMarked((*cryptoMachine)
                         ->mark_signature_upload_as_sent(bytesToRust(job->rawData()),
-                                                        stringToRust(id));
-                })));
+                                                        stringToRust(id)));
+                }, onFailure)));
                 break;
             }
             case OutgoingRequestType::RoomMessage: {
-                const auto room = q->room(stringFromRust(request.room_msg_room_id()));
+                // Already posted; it is either still on its way or has failed and waits for
+                // the user to resend or discard it. Posting it again would only duplicate it.
+                if (roomMessageRequestsInFlight.contains(id))
+                    break;
+                const auto roomId = stringFromRust(request.room_msg_room_id());
+                const auto room = q->room(roomId);
                 if (!room) {
-                    qCWarning(E2EE) << "Room" << stringFromRust(request.room_msg_room_id()) << "not found";
+                    // Rooms might still be loading; the request stays unmarked, so the crypto
+                    // machine returns it again and it's picked up on a later iteration
+                    qCWarning(E2EE) << "Room" << roomId << "not found, postponing request" << id;
                     break;
                 }
-                futures.append(
-                        room->post(loadEvent<RoomEvent>(stringFromRust(request.room_msg_matrix_type()),
-                                                    jsonFromRust(request.room_msg_content())))
-                        .whenMerged()
-                        .then([this, id](const RoomEvent& targetEvt) {
-                    (*cryptoMachine)
-                        ->mark_room_message_as_sent(stringToRust(targetEvt.id()), stringToRust(id));
-                }));
+                // Not waited for; posting it again is prevented by roomMessageRequestsInFlight
+                sendRoomMessageRequest(
+                    room, id,
+                    loadEvent<RoomEvent>(stringFromRust(request.room_msg_matrix_type()),
+                                         jsonFromRust(request.room_msg_content())));
                 break;
             }
         }
     }
 
-    QtFuture::whenAll(futures.begin(), futures.end()).then([this](const auto &) {
+    // With nothing to wait for (all requests postponed or in flight), don't loop: whenAll() would
+    // return a finished future and the continuation below would run right away, retrying the same
+    // requests over and over. The next sync calls processOutgoingRequests() again anyway.
+    if (futures.isEmpty())
+        return;
+
+    // Set before attaching the continuation, which resets it
+    isHandlingOutgoing = true;
+    QtFuture::whenAll(futures.begin(), futures.end()).then([this, anyFailed](const auto &) {
         isHandlingOutgoing = false;
         if (isBeingDestructed) {
             return;
         }
+        // The crypto machine returns failed requests again; running the loop right away would
+        // resend them over and over without delay if they keep failing (e.g., with a 4xx error).
+        // Leave that to the next sync instead, which calls this function anyway.
+        if (*anyFailed)
+            return;
         processOutgoingRequests();
     });
-    isHandlingOutgoing = true;
+}
+
+void Connection::Private::sendRoomMessageRequest(Room* room, const QString& requestId,
+                                                 RoomEventPtr event)
+{
+    const auto context = new QObject(room);
+
+    const auto& pendingItem = room->post(std::move(event));
+    const auto txnId = pendingItem->transactionId();
+    roomMessageRequestsInFlight.insert(requestId);
+    // The room may refuse to send the event right away, before the connections below exist
+    if (pendingItem.deliveryStatus() == EventStatus::SendingFailed)
+        qCWarning(E2EE) << "Failed to send room message for transaction" << txnId;
+
+    connect(room, &Room::messageSent, context,
+            [this, context, txnId, requestId](const QString& sentTxnId, const QString& eventId) {
+                if (sentTxnId != txnId)
+                    return;
+                if (cryptoMachine)
+                    (*cryptoMachine)
+                        ->mark_room_message_as_sent(stringToRust(eventId), stringToRust(requestId));
+                roomMessageRequestsInFlight.remove(requestId);
+                context->deleteLater();
+            });
+    // Keep listening after a failure: if the user resends the event, messageSent() still arrives
+    // and the request gets marked as sent
+    connect(room, &Room::pendingEventChanged, context, [room, txnId](int index) {
+        const auto& pendingEvents = room->pendingEvents();
+        if (index < 0 || std::cmp_greater_equal(index, pendingEvents.size()))
+            return;
+        if (const auto& item = pendingEvents[static_cast<size_t>(index)];
+            item->transactionId() == txnId
+            && item.deliveryStatus() == EventStatus::SendingFailed)
+            qCWarning(E2EE) << "Failed to send room message for transaction" << txnId;
+    });
+    // A discarded event is never sent, so stop listening. The request id stays in
+    // roomMessageRequestsInFlight: the user threw the event away, so don't post it again.
+    connect(room, &Room::pendingEventAboutToDiscard, context, [room, context, txnId](int index) {
+        const auto& pendingEvents = room->pendingEvents();
+        if (index < 0 || std::cmp_greater_equal(index, pendingEvents.size())
+            || pendingEvents[static_cast<size_t>(index)]->transactionId() != txnId)
+            return;
+        context->deleteLater();
+    });
 }
 
 void Connection::Private::consumeRoomData(SyncDataList&& roomDataList,
@@ -2097,7 +2220,8 @@ bool Connection::allSessionsSelfVerified(const QString& userId) const
     return (*d->cryptoMachine)->all_sessions_verified(stringToRust(userId));
 }
 
-void Connection::Private::runShareKey(Room* room, std::function<void()> then)
+void Connection::Private::runShareKey(Room* room, std::function<void()> then,
+                                      std::function<void()> onFailure)
 {
     const auto visibility = room->historyVisibility();
 
@@ -2111,12 +2235,12 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
         }
     });
 
-    auto sendKeys = [then, this, room, ids, visibility]() {
+    auto sendKeys = [then, onFailure, this, room, ids, visibility]() {
         auto requestsResult = (*cryptoMachine)
                                   ->share_room_key(stringToRust(room->id()), ids, false,
                                                    std::to_underlying(visibility));
         if (requestsResult->has_error()) {
-            // Not running then()
+            onFailure();
             Q_EMIT q->shareRoomKeyDone();
             return;
         }
@@ -2127,25 +2251,37 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
             return;
         }
         QList<QFuture<void>> futures;
+        const auto keyNotSent = std::make_shared<bool>(false);
         for (const auto& request : requests) {
             auto txnId = request.txn_id();
+            const auto eventType = stringFromRust(request.event_type());
 
-            futures.append(QFuture<void>(q->callApi<SendToDeviceJob>(stringFromRust(request.event_type()), stringFromRust(txnId),
+            futures.append(QFuture<void>(q->callApi<SendToDeviceJob>(eventType, stringFromRust(txnId),
                                         fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
                                             request.messages()))
-            .then([this, txnId, then](const auto& sendJob) {
+            .then([this, txnId](const auto& sendJob) {
                 (*cryptoMachine)->mark_to_device_as_sent(bytesToRust(sendJob->rawData()), txnId);
+            }, [eventType, keyNotSent](const auto& sendJob) {
+                qCWarning(E2EE) << "Failed to send" << eventType << "to devices:" << sendJob->errorString();
+                // Without a withheld notice, recipients just don't learn why they lack the key
+                if (eventType != "m.room_key.withheld"_L1)
+                    *keyNotSent = true;
             })));
         }
-        QtFuture::whenAll(futures.begin(), futures.end()).then([this, then](const auto &) {
-            then();
+        QtFuture::whenAll(futures.begin(), futures.end()).then([this, then, onFailure, keyNotSent](const auto &) {
+            // The crypto machine keeps unsent requests and returns them with the next attempt
+            // to share the key, e.g. when the user resends the message
+            if (*keyNotSent)
+                onFailure();
+            else
+                then();
             Q_EMIT q->shareRoomKeyDone();
         });
     };
 
     auto missingResult = (*cryptoMachine)->get_missing_sessions(ids);
     if (missingResult->has_error()) {
-        // Not running then()
+        onFailure();
         Q_EMIT q->shareRoomKeyDone();
         return;
     }
@@ -2157,9 +2293,15 @@ void Connection::Private::runShareKey(Room* room, std::function<void()> then)
     auto missingId = missing->id();
     q->callApi<ClaimKeysJob>(
          fromRustJson<QHash<UserId, QHash<QString, QString>>>(missing->one_time_keys()))
-        .then([this, missingId, ids, then, sendKeys](const auto& claimJob) mutable {
+        .then([this, missingId, sendKeys](const auto& claimJob) {
         (*cryptoMachine)->mark_keys_claim_as_sent(bytesToRust(claimJob->rawData()), missingId);
         sendKeys();
+    }, [this, onFailure](const auto& claimJob) {
+        // Without the claimed keys, devices that have no Olm session yet wouldn't get the room
+        // key; fail rather than send a message they couldn't decrypt
+        qCWarning(E2EE) << "Failed to claim one-time keys:" << claimJob->errorString();
+        onFailure();
+        Q_EMIT q->shareRoomKeyDone();
     });
 };
 
@@ -2176,13 +2318,14 @@ void Connection::Private::startKeyShare()
             startKeyShare();
         }, Qt::QueuedConnection);
     }, Qt::SingleShotConnection);
-    auto [room, then] = keyShareQueue.dequeue();
-    runShareKey(room, then);
+    auto [room, then, onFailure] = keyShareQueue.dequeue();
+    runShareKey(room, std::move(then), std::move(onFailure));
 }
 
-void Connection::shareRoomKey(Room* room, std::function<void()> then)
+void Connection::shareRoomKey(Room* room, std::function<void()> then,
+                              std::function<void()> onFailure)
 {
-    d->keyShareQueue.enqueue({room, then});
+    d->keyShareQueue.enqueue({ room, std::move(then), std::move(onFailure) });
     if (!d->keyShareRunning) {
         d->startKeyShare();
     }
@@ -2586,7 +2729,26 @@ void Connection::Private::initializeExistingBackup()
     isInitializingBackup = true;
 
     q->callApi<GetRoomKeysVersionCurrentJob>().onResult([this](const auto& job) {
+        isInitializingBackup = false;
         (*cryptoMachine)->initialize_existing_backup(bytesToRust(job->rawData()));
+    });
+}
+
+void Connection::Private::handleBackupVersionChange()
+{
+    qCWarning(E2EE) << "The key backup on the server has changed, checking the current one";
+    q->callApi<GetRoomKeysVersionCurrentJob>().onResult([this](const auto& job) {
+        // On other errors, the next upload attempt will try again
+        if (!job->status().good() && job->error() != BaseJob::NotFound)
+            return;
+        if ((*cryptoMachine)
+                ->handle_backup_version_change(job->status().good() ? bytesToRust(job->rawData())
+                                                                     : rust::String()))
+            qCInfo(E2EE) << "Continuing with the current key backup";
+        else
+            qCWarning(E2EE) << "Stopped backing up room keys: the current key backup needs to be "
+                               "unlocked with its recovery key";
+        emit q->isBackupDecryptionKeyAvailableChanged();
     });
 }
 

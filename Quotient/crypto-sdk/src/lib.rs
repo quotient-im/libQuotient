@@ -215,21 +215,21 @@ mod ffi {
         fn receive_verification_event(self: &mut CryptoMachine, full_json: String);
 
         // Mark requests as sent
-        fn mark_keys_upload_as_sent(self: &mut CryptoMachine, request_id: String, response: String);
-        fn mark_keys_query_as_sent(self: &mut CryptoMachine, request_id: String, response: String);
-        fn mark_keys_claim_as_sent(self: &mut CryptoMachine, request_id: String, response: String);
-        fn mark_to_device_as_sent(self: &mut CryptoMachine, request_id: String, response: String);
+        fn mark_keys_upload_as_sent(self: &mut CryptoMachine, response: String, request_id: String) -> bool;
+        fn mark_keys_query_as_sent(self: &mut CryptoMachine, response: String, request_id: String) -> bool;
+        fn mark_keys_claim_as_sent(self: &mut CryptoMachine, response: String, request_id: String) -> bool;
+        fn mark_to_device_as_sent(self: &mut CryptoMachine, response: String, request_id: String) -> bool;
         fn mark_room_message_as_sent(
             self: &mut CryptoMachine,
+            event_id: String,
             request_id: String,
-            response: String,
-        );
+        ) -> bool;
         fn mark_signature_upload_as_sent(
             self: &mut CryptoMachine,
-            request_id: String,
             response: String,
-        );
-        fn mark_keys_backup_as_sent(self: &mut CryptoMachine, response: String, request_id: String);
+            request_id: String,
+        ) -> bool;
+        fn mark_keys_backup_as_sent(self: &mut CryptoMachine, response: String, request_id: String) -> bool;
 
         // Specific CryptoMachine functions
         fn share_room_key(
@@ -425,6 +425,7 @@ mod ffi {
         fn has_pending_backup_key(self: &CryptoMachine) -> bool;
         fn has_initialized_backup(self: &CryptoMachine) -> bool;
         fn initialize_existing_backup(self: &mut CryptoMachine, version_reply: String);
+        fn handle_backup_version_change(self: &mut CryptoMachine, version_reply: String) -> bool;
         fn backup_keys(self: &mut CryptoMachine) -> Box<BackupRequestResult>;
 
         fn has_request(self: &BackupRequest) -> bool;
