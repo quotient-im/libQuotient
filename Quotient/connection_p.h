@@ -22,6 +22,7 @@
 #include "crypto-sdk/lib.h"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QPointer>
 #include <QtCore/QQueue>
 
 namespace Quotient {
@@ -58,7 +59,8 @@ public:
     int syncTimeout = -1;
     std::optional<rust::Box<crypto::CryptoMachine>> cryptoMachine;
     struct KeyShareRequest {
-        Room* room;
+        //! The room may get deleted while the request waits in the queue
+        QPointer<Room> room;
         std::function<void()> then;
         std::function<void()> onFailure;
     };
@@ -213,9 +215,10 @@ public:
     QFuture<void> setupPicklingKey();
     bool setupCryptoMachine(const QByteArray& picklingKey);
     void sendRoomMessageRequest(Room* room, const QString& requestId, RoomEventPtr event);
-    void runShareKey(Room* room, std::function<void()> then, std::function<void()> onFailure);
-    void shareKeyWithMembers(Room* room, std::function<void()> then,
-                             std::function<void()> onFailure);
+    void runShareKey(KeyShareRequest request);
+    void shareKeyWithMembers(KeyShareRequest request);
+    void sendKeys(Quotient::Connection::Private::KeyShareRequest &&request,
+                  rust::Vec<rust::String> ids, HistoryVisibility visibility);
     JobHandle<QueryKeysJob> startKeysQuery(const crypto::OutgoingRequest& request);
     //! \brief Run the outgoing requests loop until it stops
     //!

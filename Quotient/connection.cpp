@@ -2257,25 +2257,26 @@ bool Connection::allSessionsSelfVerified(const QString& userId) const
     return (*d->cryptoMachine)->all_sessions_verified(stringToRust(userId));
 }
 
-void Connection::Private::runShareKey(Room* room, std::function<void()> then,
-                                      std::function<void()> onFailure)
+void Connection::Private::runShareKey(KeyShareRequest request)
 {
-    room->loadAllMembers().then(q, [this, room = QPointer(room), then, onFailure](const bool loaded) {
-        if (!room) {
+    request.room->loadAllMembers()
+        .then(q, [this, request = std::move(request)](const bool loaded) mutable {
+            if (!request.room) {
+                Q_EMIT q->shareRoomKeyDone();
+                return;
+            }
+            if (!loaded) {
+                qCWarning(E2EE) << "Could not load the members of" << request.room->id()
+                                << "to share the room key with";
+                request.onFailure();
+                Q_EMIT q->shareRoomKeyDone();
+                return;
+            }
+            shareKeyWithMembers(std::move(request));
+        })
+        .onCanceled(q, [this] {
             Q_EMIT q->shareRoomKeyDone();
-            return;
-        }
-        if (!loaded) {
-            qCWarning(E2EE) << "Could not load the members of" << room->id()
-                            << "to share the room key with";
-            onFailure();
-            Q_EMIT q->shareRoomKeyDone();
-            return;
-        }
-        shareKeyWithMembers(room, then, onFailure);
-    }).onCanceled(q, [this] {
-        Q_EMIT q->shareRoomKeyDone();
-    });
+        });
 }
 
 JobHandle<QueryKeysJob> Connection::Private::startKeysQuery(const crypto::OutgoingRequest& request)
@@ -2286,107 +2287,120 @@ JobHandle<QueryKeysJob> Connection::Private::startKeysQuery(const crypto::Outgoi
         timeout > 0 ? timeout : std::optional<int>());
 }
 
-void Connection::Private::shareKeyWithMembers(Room* room, std::function<void()> then,
-                                              std::function<void()> onFailure)
+void Connection::Private::sendKeys(KeyShareRequest&& request, rust::Vec<rust::String> ids,
+                                   HistoryVisibility visibility)
 {
-    const auto visibility = room->historyVisibility();
+    // If the room was deleted, the callbacks stop making sense
+    if (!request.room) {
+        Q_EMIT q->shareRoomKeyDone();
+        return;
+    }
 
-    rust::Vec<rust::String> ids{};
-    room->currentState().queryAll([&ids, visibility](const RoomMemberEvent &e) {
-        if (e.membership() == Membership::Join
-            || (e.isInvite() && visibility != HistoryVisibility::Joined)) {
-            // Invited users will be able to read messages sent while they are invited, unless only
-            // messages from the moment they join on are visible to them
-            ids.push_back(stringToRust(e.stateKey()));
+    const auto requestsToSend = (*cryptoMachine)
+                                    ->share_room_key(stringToRust(request.room->id()), ids, false,
+                                                     std::to_underlying(visibility));
+    if (requestsToSend->has_error()) {
+        request.onFailure();
+        Q_EMIT q->shareRoomKeyDone();
+        return;
+    }
+    auto requests = requestsToSend->value();
+    if (requests.empty()) {
+        request.then();
+        Q_EMIT q->shareRoomKeyDone();
+        return;
+    }
+    QList<QFuture<bool>> futures;
+    for (const auto &requestToSend : requests) {
+        auto txnId = requestToSend.txn_id();
+        const auto eventType = stringFromRust(requestToSend.event_type());
+
+        futures << q->callApi<SendToDeviceJob>(
+                        eventType, stringFromRust(txnId),
+                        fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
+                            requestToSend.messages()))
+                       .then([this, txnId](const auto &j) {
+            (*cryptoMachine)->mark_to_device_as_sent(bytesToRust(j->rawData()), txnId);
+            return true;
+        }, [eventType](const auto &j) {
+            qCWarning(E2EE) << "Failed to send" << eventType
+                            << "to devices:" << j->errorString();
+            // Without a withheld notice, recipients just don't learn why they lack the key
+            return eventType == "m.room_key.withheld"_L1;
+        });
+    }
+    QtFuture::whenAll(futures.begin(), futures.end())
+        .then([this, req = std::move(request)](const QList<QFuture<bool>> &sendFutures) {
+            // The crypto machine keeps unsent requests and returns them with the next attempt
+            // to share the key, e.g. when the user resends the message
+            if (std::ranges::all_of(sendFutures,
+                                    [](const auto &f) { return !f.isCanceled() && f.result(); }))
+                req.then();
+            else
+                req.onFailure();
+            emit q->shareRoomKeyDone();
+        });
+}
+
+void Connection::Private::shareKeyWithMembers(KeyShareRequest request)
+{
+    // The visibility and the ids below are a snapshot: a history-visibility change coming with a
+    // sync while the share is in flight converges via the crypto machine's key rotation on the
+    // next share, so only the messages of this batch are affected
+    const auto visibility = request.room->historyVisibility();
+
+    rust::Vec<rust::String> memberIds{};
+    request.room->currentState().queryAll(
+        [&memberIds,
+         includeInited = visibility != HistoryVisibility::Joined](const RoomMemberEvent &e) {
+        if (e.membership() == Membership::Join || (e.isInvite() && includeInited)) {
+            memberIds.push_back(stringToRust(e.stateKey()));
         }
     });
 
-    auto sendKeys = [then, onFailure, this, room, ids, visibility]() {
-        auto requestsResult = (*cryptoMachine)
-                                  ->share_room_key(stringToRust(room->id()), ids, false,
-                                                   std::to_underlying(visibility));
-        if (requestsResult->has_error()) {
-            onFailure();
-            Q_EMIT q->shareRoomKeyDone();
-            return;
-        }
-        auto requests = requestsResult->value();
-        if (requests.empty()) {
-            then();
-            Q_EMIT q->shareRoomKeyDone();
-            return;
-        }
-        QList<QFuture<void>> futures;
-        const auto keyNotSent = std::make_shared<bool>(false);
-        for (const auto& request : requests) {
-            auto txnId = request.txn_id();
-            const auto eventType = stringFromRust(request.event_type());
-
-            futures.append(QFuture<void>(q->callApi<SendToDeviceJob>(eventType, stringFromRust(txnId),
-                                        fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
-                                            request.messages()))
-            .then([this, txnId](const auto& sendJob) {
-                (*cryptoMachine)->mark_to_device_as_sent(bytesToRust(sendJob->rawData()), txnId);
-            }, [eventType, keyNotSent](const auto& sendJob) {
-                qCWarning(E2EE) << "Failed to send" << eventType << "to devices:" << sendJob->errorString();
-                // Without a withheld notice, recipients just don't learn why they lack the key
-                if (eventType != "m.room_key.withheld"_L1)
-                    *keyNotSent = true;
-            })));
-        }
-        QtFuture::whenAll(futures.begin(), futures.end()).then([this, then, onFailure, keyNotSent](const auto &) {
-            // The crypto machine keeps unsent requests and returns them with the next attempt
-            // to share the key, e.g. when the user resends the message
-            if (*keyNotSent)
-                onFailure();
-            else
-                then();
-            Q_EMIT q->shareRoomKeyDone();
-        });
-    };
-
-    (*cryptoMachine)->update_tracked_users(ids);
+    (*cryptoMachine)->update_tracked_users(memberIds);
     // Only the loop may request key queries: the crypto machine only counts the latest batch
-    whenOutgoingRequestsDone().then(q, [this, room = QPointer(room), ids, then, onFailure,
-                                        sendKeys](const bool keysQueried) {
-        if (!room) {
-            Q_EMIT q->shareRoomKeyDone();
+    whenOutgoingRequestsDone()
+        .then(q, [this, req = std::move(request), ids = std::move(memberIds), visibility](
+                     const bool keysQueried) mutable {
+        if (!req.room) {
+            emit q->shareRoomKeyDone();
             return;
         }
         if (!keysQueried) {
             // get_missing_sessions() would block for its whole timeout, waiting for the queries
-            qCWarning(E2EE) << "Could not get the devices of the members of" << room->id()
+            qCWarning(E2EE) << "Could not get the devices of the members of" << req.room->id()
                             << "to share the room key with";
-            onFailure();
-            Q_EMIT q->shareRoomKeyDone();
+            req.onFailure();
+            emit q->shareRoomKeyDone();
             return;
         }
         auto missingResult = (*cryptoMachine)->get_missing_sessions(ids);
         if (missingResult->has_error()) {
-            onFailure();
-            Q_EMIT q->shareRoomKeyDone();
+            req.onFailure();
+            emit q->shareRoomKeyDone();
             return;
         }
         if (!missingResult->has_request()) {
-            sendKeys();
+            sendKeys(std::move(req), std::move(ids), visibility);
             return;
         }
         auto missing = missingResult->request();
         auto missingId = missing->id();
         q->callApi<ClaimKeysJob>(
              fromRustJson<QHash<UserId, QHash<QString, QString>>>(missing->one_time_keys()))
-            .then([this, missingId, sendKeys](const auto& claimJob) {
+            .then([this, missingId, req, ids, visibility](const auto& claimJob) mutable {
             (*cryptoMachine)->mark_keys_claim_as_sent(bytesToRust(claimJob->rawData()), missingId);
-            sendKeys();
-        }, [this, onFailure](const auto& claimJob) {
+            sendKeys(std::move(req), std::move(ids), visibility);
+        }, [this, req](const auto& claimJob) {
             // Without the claimed keys, devices that have no Olm session yet wouldn't get the room
             // key; fail rather than send a message they couldn't decrypt
             qCWarning(E2EE) << "Failed to claim one-time keys:" << claimJob->errorString();
-            onFailure();
-            Q_EMIT q->shareRoomKeyDone();
+            req.onFailure();
+            emit q->shareRoomKeyDone();
         });
     });
-};
+}
 
 void Connection::Private::startKeyShare()
 {
@@ -2401,8 +2415,13 @@ void Connection::Private::startKeyShare()
             startKeyShare();
         }, Qt::QueuedConnection);
     }, Qt::SingleShotConnection);
-    auto [room, then, onFailure] = keyShareQueue.dequeue();
-    runShareKey(room, std::move(then), std::move(onFailure));
+    auto request = keyShareQueue.dequeue();
+    if (!request.room) {
+        // The room was deleted while the share waited in the queue; nothing to run the request on
+        Q_EMIT q->shareRoomKeyDone();
+        return;
+    }
+    runShareKey(std::move(request));
 }
 
 void Connection::shareRoomKey(Room* room, std::function<void()> then,
