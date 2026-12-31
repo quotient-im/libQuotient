@@ -14,6 +14,7 @@
 
 #include "csapi/account-data.h"
 #include "csapi/capabilities.h"
+#include "csapi/keys.h"
 #include "csapi/logout.h"
 #include "csapi/versions.h"
 #include "csapi/wellknown.h"
@@ -21,6 +22,7 @@
 #include "crypto-sdk/lib.h"
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QPointer>
 #include <QtCore/QQueue>
 
 namespace Quotient {
@@ -57,7 +59,8 @@ public:
     int syncTimeout = -1;
     std::optional<rust::Box<crypto::CryptoMachine>> cryptoMachine;
     struct KeyShareRequest {
-        Room* room;
+        //! The room may get deleted while the request waits in the queue
+        QPointer<Room> room;
         std::function<void()> then;
         std::function<void()> onFailure;
     };
@@ -96,6 +99,9 @@ public:
     }
 
     bool isHandlingOutgoing = false;
+    std::vector<std::shared_ptr<QPromise<bool>>> outgoingRequestsWaiters;
+    //! Whether the outgoing requests loop should do another round even after a failure
+    bool outgoingRerunRequested = false;
     //! Ids of RoomMessage requests posted to a room but not yet confirmed by the server
     QSet<QString> roomMessageRequestsInFlight;
 
@@ -209,7 +215,16 @@ public:
     QFuture<void> setupPicklingKey();
     bool setupCryptoMachine(const QByteArray& picklingKey);
     void sendRoomMessageRequest(Room* room, const QString& requestId, RoomEventPtr event);
-    void runShareKey(Room* room, std::function<void()> then, std::function<void()> onFailure);
+    void runShareKey(KeyShareRequest request);
+    void shareKeyWithMembers(KeyShareRequest request);
+    void sendKeys(Quotient::Connection::Private::KeyShareRequest &&request,
+                  rust::Vec<rust::String> ids, HistoryVisibility visibility);
+    JobHandle<QueryKeysJob> startKeysQuery(const crypto::OutgoingRequest& request);
+    //! \brief Run the outgoing requests loop until it stops
+    //!
+    //! The future yields false if a key query failed or couldn't be processed, true otherwise.
+    QFuture<bool> whenOutgoingRequestsDone();
+    void finishOutgoingRequestsWaiters(bool keysQueriesSucceeded);
     void startKeyShare();
 
     QString databaseDir() const;

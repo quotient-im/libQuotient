@@ -294,7 +294,10 @@ public:
     Changes updateStats(const rev_iter_t& from, const rev_iter_t& to);
     bool markMessagesAsRead(const rev_iter_t& upToMarker, bool sendPublicReceipts);
 
-    void getAllMembers();
+    //! Whether all joined and invited members are in the current state (see lazy loading)
+    bool allMembersKnown() const;
+    //! Users whose membership changed with a sync while allMembersJob was running
+    QSet<QString> membersChangedDuringMembersJob;
 
     const PendingEventItem& sendEvent(RoomEventPtr&& event);
 
@@ -1042,30 +1045,50 @@ const RoomTombstoneEvent* Room::tombstone() const
     return currentState().get<RoomTombstoneEvent>();
 }
 
-void Room::Private::getAllMembers()
+bool Room::Private::allMembersKnown() const
 {
-    // If already loaded or already loading, there's nothing to do here. With no member events at
-    // all, members are definitely not loaded, even if joinedCount() is not (yet) known.
-    const auto knownCount = currentState.eventsOfType(RoomMemberEvent::TypeId).size();
-    if ((knownCount > 0 && q->joinedCount() <= knownCount) || isJobPending(allMembersJob))
-        return;
-
-    allMembersJob = connection->callApi<GetMembersByRoomJob>(
-        id, connection->nextBatchToken(), "join"_L1);
-    auto nextIndex = timeline.empty() ? 0 : timeline.back().index() + 1;
-    connect(allMembersJob, &BaseJob::success, q, [this, nextIndex] {
-        Q_ASSERT(timeline.empty() || nextIndex <= q->maxTimelineIndex() + 1);
-        auto roomChanges = updateStateFrom(allMembersJob->chunk());
-        // Replay member events that arrived after the point for which
-        // the full members list was requested.
-        if (!timeline.empty())
-            for (auto it = q->findInTimeline(nextIndex).base();
-                 it != syncEdge(); ++it)
-                if (is<RoomMemberEvent>(**it))
-                    roomChanges |= q->processStateEvent(**it);
-        postprocessChanges(roomChanges);
-        emit q->allMembersLoaded();
+    const auto expected = summary.joinedMemberCount.value_or(0)
+                          + summary.invitedMemberCount.value_or(0);
+    qsizetype known = 0;
+    currentState.queryAll([&known](const RoomMemberEvent& e) {
+        const auto membership = e.membership();
+        if (membership == Membership::Join || membership == Membership::Invite)
+            ++known;
     });
+    // With no members known at all, they are definitely not loaded, even if the expected number
+    // is not (yet) known
+    return known > 0 && known >= expected;
+}
+
+QFuture<bool> Room::loadAllMembers()
+{
+    if (d->allMembersKnown())
+        return QtFuture::makeReadyValueFuture(true);
+
+    // Unless a job is already loading the members, start one
+    if (!isJobPending(d->allMembersJob)) {
+        d->membersChangedDuringMembersJob.clear();
+        // Invited members are needed as well, e.g. to share room keys with them
+        d->allMembersJob = connection()
+                               ->callApi<GetMembersByRoomJob>(id(), connection()->nextBatchToken(),
+                                                              QString(), "leave"_L1)
+                               .then(this, [this] {
+            // The response has the members as of the moment the job started; membership changes
+            // that came with syncs since then (see updateData()) are newer, so keep those
+            auto events = d->allMembersJob->chunk();
+            std::erase_if(events, [this](const auto& event) {
+                return d->membersChangedDuringMembersJob.contains(event->stateKey());
+            });
+            d->membersChangedDuringMembersJob.clear();
+            d->postprocessChanges(d->updateStateFrom(std::move(events)));
+            emit allMembersLoaded();
+        });
+    }
+
+    // Callers may also wait for a job that someone else started
+    return QtFuture::whenAny(QtFuture::connect(this, &Room::allMembersLoaded),
+                             QtFuture::connect(d->allMembersJob.get(), &BaseJob::failure))
+        .then([]<typename... Fts>(const std::variant<Fts...> &v) { return v.index() == 0; });
 }
 
 bool Room::displayed() const { return d->displayed; }
@@ -1078,7 +1101,7 @@ void Room::setDisplayed(bool displayed)
     d->displayed = displayed;
     emit displayedChanged(displayed);
     if (displayed)
-        d->getAllMembers();
+        loadAllMembers();
 }
 
 QString Room::firstDisplayedEventId() const { return d->firstDisplayedEventId; }
@@ -1839,6 +1862,19 @@ void Room::updateData(SyncRoomData&& data, bool fromCache)
     if (d->prevBatch && d->prevBatch->isEmpty())
         *d->prevBatch = data.timelinePrevBatch;
     setJoinState(data.joinState);
+
+    // While the full member list is loading, membership changes coming with syncs are newer than
+    // what the member list will have; remember them so that it doesn't override them
+    if (isJobPending(d->allMembersJob)) {
+        const auto rememberMember = [this](const RoomEvent& event) {
+            if (is<RoomMemberEvent>(event))
+                d->membersChangedDuringMembersJob.insert(event.stateKey());
+        };
+        for (const auto& event : data.state)
+            rememberMember(*event);
+        for (const auto& event : data.timeline)
+            rememberMember(*event);
+    }
 
     Changes roomChanges {};
     // The order of calculation is important - don't merge the lines!
