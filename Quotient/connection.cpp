@@ -772,8 +772,9 @@ QFuture<void> Connection::Private::receiveCryptoSyncChanges(const QByteArray &ra
     // on success, or after MaxAttempts, it settles the promise.
     // NB: cp = this is to work around the GCC 15 ICE when trying to check access to outer-this
     //     pointer members
-    [cp = this, rawData, p = std::move(pr), attempt = 1](this auto &&self) {
-        static_assert(!std::is_const_v<decltype(self)>); // We need to move it, so just in case
+    [cp = this, rawData, p = std::move(pr), attempt = 1]<typename Self>
+        requires (!std::is_const_v<Self>)
+    (this Self &&self) {
         // TODO: migrate to QCoro
         static constexpr auto MaxAttempts = 3;
 
