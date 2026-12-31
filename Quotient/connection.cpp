@@ -410,7 +410,7 @@ bool Connection::Private::setupCryptoMachine(const QByteArray& picklingKey)
         qCritical() << "Failed to load crypto machine"
                     << static_cast<int>((*cryptoMachine)->error())
                     << stringFromRust((*cryptoMachine)->error_string());
-        Q_EMIT q->unrecoverableCryptoError();
+        emit q->unrecoverableCryptoError();
         return false;
     }
 
@@ -2214,7 +2214,7 @@ Quotient::KeyVerificationSession* Connection::startKeyVerificationSession(const 
                                                                 const QString& deviceId)
 {
     auto session = KeyVerificationSession::requestDeviceVerification(userId, deviceId, this);
-    Q_EMIT newKeyVerificationSession(session);
+    emit newKeyVerificationSession(session);
     return session;
 }
 
@@ -2248,7 +2248,7 @@ void Connection::startSelfVerification()
                              stringFromRust(request->to_device_txn_id()),
                              fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
                                  request->to_device_messages()));
-    Q_EMIT newKeyVerificationSession(
+    emit newKeyVerificationSession(
         KeyVerificationSession::selfVerification(stringFromRust(request->verification_id()), this));
 }
 
@@ -2262,20 +2262,20 @@ void Connection::Private::runShareKey(KeyShareRequest request)
     request.room->loadAllMembers()
         .then(q, [this, request = std::move(request)](const bool loaded) mutable {
             if (!request.room) {
-                Q_EMIT q->shareRoomKeyDone();
+                emit q->shareRoomKeyDone();
                 return;
             }
             if (!loaded) {
                 qCWarning(E2EE) << "Could not load the members of" << request.room->id()
                                 << "to share the room key with";
                 request.onFailure();
-                Q_EMIT q->shareRoomKeyDone();
+                emit q->shareRoomKeyDone();
                 return;
             }
             shareKeyWithMembers(std::move(request));
         })
         .onCanceled(q, [this] {
-            Q_EMIT q->shareRoomKeyDone();
+            emit q->shareRoomKeyDone();
         });
 }
 
@@ -2292,7 +2292,7 @@ void Connection::Private::sendKeys(KeyShareRequest&& request, rust::Vec<rust::St
 {
     // If the room was deleted, the callbacks stop making sense
     if (!request.room) {
-        Q_EMIT q->shareRoomKeyDone();
+        emit q->shareRoomKeyDone();
         return;
     }
 
@@ -2301,7 +2301,7 @@ void Connection::Private::sendKeys(KeyShareRequest&& request, rust::Vec<rust::St
                                                          false, std::to_underlying(visibility));
     if (shareRoomKeyResult->has_error()) {
         request.onFailure();
-        Q_EMIT q->shareRoomKeyDone();
+        emit q->shareRoomKeyDone();
         return;
     }
     auto futures =
@@ -2413,7 +2413,7 @@ void Connection::Private::startKeyShare()
     auto request = keyShareQueue.dequeue();
     if (!request.room) {
         // The room was deleted while the share waited in the queue; nothing to run the request on
-        Q_EMIT q->shareRoomKeyDone();
+        emit q->shareRoomKeyDone();
         return;
     }
     runShareKey(std::move(request));
