@@ -2296,39 +2296,34 @@ void Connection::Private::sendKeys(KeyShareRequest&& request, rust::Vec<rust::St
         return;
     }
 
-    const auto requestsToSend = (*cryptoMachine)
-                                    ->share_room_key(stringToRust(request.room->id()), ids, false,
-                                                     std::to_underlying(visibility));
-    if (requestsToSend->has_error()) {
+    const auto shareRoomKeyResult = (*cryptoMachine)
+                                        ->share_room_key(stringToRust(request.room->id()), ids,
+                                                         false, std::to_underlying(visibility));
+    if (shareRoomKeyResult->has_error()) {
         request.onFailure();
         Q_EMIT q->shareRoomKeyDone();
         return;
     }
-    auto requests = requestsToSend->value();
-    if (requests.empty()) {
-        request.then();
-        Q_EMIT q->shareRoomKeyDone();
-        return;
-    }
-    QList<QFuture<bool>> futures;
-    for (const auto &requestToSend : requests) {
+    auto futures =
+        std::ranges::transform_view(shareRoomKeyResult->value(),
+                                    [this](const crypto::ToDeviceRequest &requestToSend) {
         auto txnId = requestToSend.txn_id();
         const auto eventType = stringFromRust(requestToSend.event_type());
 
-        futures << q->callApi<SendToDeviceJob>(
-                        eventType, stringFromRust(txnId),
-                        fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
-                            requestToSend.messages()))
-                       .then([this, txnId](const auto &j) {
+        return q
+            ->callApi<SendToDeviceJob>(eventType, stringFromRust(txnId),
+                                       fromRustJson<QHash<UserId, QHash<QString, QJsonObject>>>(
+                                           requestToSend.messages()))
+            .then([this, txnId](const auto &j) {
             (*cryptoMachine)->mark_to_device_as_sent(bytesToRust(j->rawData()), txnId);
             return true;
         }, [eventType](const auto &j) {
-            qCWarning(E2EE) << "Failed to send" << eventType
-                            << "to devices:" << j->errorString();
+            qCWarning(E2EE) << "Failed to send" << eventType << "to devices:" << j->errorString();
             // Without a withheld notice, recipients just don't learn why they lack the key
             return eventType == "m.room_key.withheld"_L1;
         });
-    }
+    }) | std::ranges::to<QList>();
+    // NB: for an empty list, whenAll() triggers then() and allOf() returns true, no special case
     QtFuture::whenAll(futures.begin(), futures.end())
         .then([this, req = std::move(request)](const QList<QFuture<bool>> &sendFutures) {
             // The crypto machine keeps unsent requests and returns them with the next attempt
