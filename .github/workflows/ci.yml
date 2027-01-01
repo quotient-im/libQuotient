@@ -26,10 +26,7 @@ jobs:
         os: [ ubuntu-26.04 ] # Temporary: non-Linux jobs removed for the failure reproduction
         qt-version: [ '6.10' ]
         override-compiler: [ '' ] # Defaults: MSVC on Windows, Clang elsewhere
-        include: # Temporary: extra identical Linux jobs; the field only makes them distinct
-        - stress-id: 1
-        - stress-id: 2
-        - stress-id: 3
+        stress-id: [ 1, 2, 3, 4 ] # Temporary: just makes the otherwise identical jobs distinct
 
     env:
       GCC_VERSION: -15
@@ -217,7 +214,7 @@ jobs:
         # TestThread::initTestCase() failure (the malformed /login response that
         # GetLoginFlowsJob currently accepts as an empty successful result).
         rc=0
-        for round in 1 2 3; do
+        for round in 1 2; do
             echo "=== testthread stress round $round ==="
             pids=()
             for _ in 1 2; do
