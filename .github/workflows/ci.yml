@@ -182,7 +182,7 @@ jobs:
     - name: Build and install ECM
       run: |
         cd ..
-        git clone https://invent.kde.org/frameworks/extra-cmake-modules.git
+        git clone --depth=1 https://github.com/KDE/extra-cmake-modules.git
         cmake -S extra-cmake-modules -B extra-cmake-modules/build $CMAKE_ARGS
         cmake --build extra-cmake-modules/build --target install
 
