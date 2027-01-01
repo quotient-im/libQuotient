@@ -20,19 +20,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 4 # Temporary: several identical Linux jobs to raise the odds of reproducing
+                     # the flaky testthread failure (see the stress "Run tests" step below)
       matrix:
-        os: [ ubuntu-26.04, macos-15, macos-15-intel, windows-latest ]
+        os: [ ubuntu-26.04 ] # Temporary: non-Linux jobs removed for the failure reproduction
         qt-version: [ '6.10' ]
         override-compiler: [ '' ] # Defaults: MSVC on Windows, Clang elsewhere
-        include: # Attach API updating and static analysis to specific jobs
-        - os: ubuntu-26.04
-          qt-version: '6.10'
-          override-compiler: GCC
-          update-api: update-api
-          static-analysis: sonar # NB: to use sonar with Clang, replace gcov usage with lcov
-        - os: ubuntu-26.04
-          qt-version: '6.9'
+        include: # Temporary: extra identical Linux jobs; the field only makes them distinct
+        - stress-id: 1
+        - stress-id: 2
+        - stress-id: 3
 
     env:
       GCC_VERSION: -15
@@ -211,22 +208,33 @@ jobs:
 
     - name: Run tests
       env:
-        TEST_USER: ${{ secrets.TEST_USER }}
-        TEST_PWD: ${{ secrets.TEST_PWD }}
-        QT_ASSUME_STDERR_HAS_CONSOLE: 1 # Windows needs this for meaningful debug output
         QT_LOGGING_RULES: 'quotient.*.debug=true;quotient.jobs.sync.debug=false;quotient.events.ephemeral.debug=false;quotient.events.state.debug=false;quotient.events.members.debug=false'
         QT_MESSAGE_PATTERN: '%{time h:mm:ss.zzz}|%{category}|%{if-debug}D%{endif}%{if-info}I%{endif}%{if-warning}W%{endif}%{if-critical}C%{endif}%{if-fatal}F%{endif}|%{message}'
       run: |
-        CTEST_ARGS="--test-dir $BUILD_PATH --output-on-failure"
-        if [[ '${{ runner.os }}' != 'Linux' ]]; then
-            CTEST_ARGS="$CTEST_ARGS -LE needs_mock_server"
-        else
-            . autotests/setup-tests.sh
-        fi
-        GTEST_COLOR=1 ctest $CTEST_ARGS
-        [[ -z "$TEST_USER" ]] || \
-            quotest "$TEST_USER" "$TEST_PWD" quotest-gha '#quotest:matrix.org' "$QUOTEST_ORIGIN"
-      timeout-minutes: 4 # quotest is supposed to finish within 3 minutes, actually
+        . autotests/setup-tests.sh
+        # Temporary stress reproduction: run testthread repeatedly, two concurrent
+        # processes at a time, against the same homeserver, to provoke the flaky
+        # TestThread::initTestCase() failure (the malformed /login response that
+        # GetLoginFlowsJob currently accepts as an empty successful result).
+        rc=0
+        for round in 1 2 3; do
+            echo "=== testthread stress round $round ==="
+            pids=()
+            for _ in 1 2; do
+                GTEST_COLOR=1 ctest --test-dir $BUILD_PATH -R '^testthread$' \
+                    --output-on-failure &
+                pids+=($!)
+            done
+            for pid in "${pids[@]}"; do
+                wait "$pid" || rc=1
+            done
+            if [ $rc -ne 0 ]; then
+                echo "testthread FAILED in round $round" >&2
+                break
+            fi
+        done
+        exit $rc
+      timeout-minutes: 20
 
     - name: Prepare coverage files for Sonar analysis
       if: matrix.static-analysis == 'sonar'
