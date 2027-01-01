@@ -11,7 +11,12 @@ QUrl GetLoginFlowsJob::makeRequestUrl(const HomeserverData& hsData)
 
 GetLoginFlowsJob::GetLoginFlowsJob()
     : BaseJob(HttpVerb::Get, u"GetLoginFlowsJob"_s, makePath("/_matrix/client/v3", "/login"), false)
-{}
+{
+    // Not marked required in the API spec, but a successful response without it
+    // is useless to us; checking for it makes BaseJob retry on a malformed reply
+    // instead of settling as an empty successful result (see the testthread CI flake).
+    addExpectedKey(u"flows"_s);
+}
 
 LoginJob::LoginJob(const QString& type, const std::optional<UserIdentifier>& identifier,
                    const QString& password, const QString& token, const QString& deviceId,
