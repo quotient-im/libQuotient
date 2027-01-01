@@ -209,29 +209,13 @@ jobs:
         QT_MESSAGE_PATTERN: '%{time h:mm:ss.zzz}|%{category}|%{if-debug}D%{endif}%{if-info}I%{endif}%{if-warning}W%{endif}%{if-critical}C%{endif}%{if-fatal}F%{endif}|%{message}'
       run: |
         . autotests/setup-tests.sh
-        # Temporary stress reproduction: run testthread repeatedly, two concurrent
-        # processes at a time, against the same homeserver, to provoke the flaky
-        # TestThread::initTestCase() failure (the malformed /login response that
-        # GetLoginFlowsJob currently accepts as an empty successful result).
-        rc=0
-        for round in 1 2; do
-            echo "=== testthread stress round $round ==="
-            pids=()
-            for _ in 1 2; do
-                GTEST_COLOR=1 ctest --test-dir $BUILD_PATH -R '^testthread$' \
-                    --output-on-failure &
-                pids+=($!)
-            done
-            for pid in "${pids[@]}"; do
-                wait "$pid" || rc=1
-            done
-            if [ $rc -ne 0 ]; then
-                echo "testthread FAILED in round $round" >&2
-                break
-            fi
-        done
-        exit $rc
-      timeout-minutes: 20
+        # Temporary: the regular test run, repeated across several concurrent jobs
+        # to raise the odds of reproducing the flaky TestThread::initTestCase()
+        # failure. (Stress loops within a job don't work: more than ~2 testthread
+        # runs per homeserver exhaust the rc_invites rate limit and kill the test
+        # through an unrelated artifact.)
+        GTEST_COLOR=1 ctest --test-dir $BUILD_PATH --output-on-failure
+      timeout-minutes: 4
 
     - name: Prepare coverage files for Sonar analysis
       if: matrix.static-analysis == 'sonar'
