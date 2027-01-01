@@ -94,7 +94,7 @@ void KeyVerificationSession::setState(State state)
     }
 
     m_state = state;
-    Q_EMIT stateChanged();
+    emit stateChanged();
 }
 
 void KeyVerificationSession::setSasState(SasState state)
@@ -104,7 +104,7 @@ void KeyVerificationSession::setSasState(SasState state)
     }
 
     m_sasState = state;
-    Q_EMIT sasStateChanged();
+    emit sasStateChanged();
 
     if (m_sasState == SASKEYSEXCHANGED) {
         emit sasEmojisChanged();
@@ -117,7 +117,7 @@ void KeyVerificationSession::setSasState(SasState state)
 
 QList<EmojiEntry> KeyVerificationSession::sasEmojis()
 {
-    auto raw = m_connection->d->keyVerificationSasEmoji(this);
+    const auto raw = m_connection->d->keyVerificationSasEmoji(this);
 
     QList<EmojiEntry> out;
     for (const auto& [symbol, description] : raw) {

@@ -37,3 +37,4 @@ latex/
 Quotient/crypto-sdk/target
 .kateproject.build
 Quotient/crypto-sdk/Cargo.lock
+Quotient/crypto-sdk/.qtcreator
